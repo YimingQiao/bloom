@@ -760,39 +760,66 @@ void ExcitationGraphManager::ExecuteTransfer() {
 		if (!source_op) {
 			continue;
 		}
-		idx_t persistent_filter_memory, temporary_filter_memory;
-		EstimateFilterMemory(static_cast<idx_t>(state_.Cardinality(table_id)), informative_candidates,
-		                     persistent_filter_memory, temporary_filter_memory);
-		auto maximum_source_rows = MaxValue<idx_t>(ComputeBaseTableRows(*source_op), source_op->estimated_cardinality);
-		auto *registered_scanner = executor_.Find(*source_op);
-		idx_t collection_memory = 0;
-		idx_t collection_copies = 0;
-		if (!executor_.IsMaterialized(*source_op)) {
-			collection_memory = EstimateCollectionMemory(maximum_source_rows, source_op->types);
-			// A disk source can briefly hold its initial materialization and its
-			// filtered compacted replacement at the same time.
-			collection_copies = 2;
-		} else if (registered_scanner && !executor_.OwnsMaterializedData(*source_op) &&
-		           registered_scanner->NeedsCompaction()) {
-			// CHUNK_GET is already in memory and remains owned by DuckDB. Applying
-			// pending filters creates exactly one Bloom-owned compacted collection.
-			auto *borrowed = registered_scanner->GetData();
-			collection_memory = borrowed ? borrowed->AllocationSize() : 0;
-			collection_copies = 1;
-		}
-		// Filters and their task-local build states coexist with any new source
-		// collections accounted above.
-		auto requested_memory = SaturatingMultiply(collection_memory, collection_copies);
-		requested_memory = SaturatingAdd(requested_memory, persistent_filter_memory);
-		requested_memory = SaturatingAdd(requested_memory, temporary_filter_memory);
 		auto retained_memory = RetainedMemoryUsage();
-		if (!FitsMemoryBudget(retained_memory, requested_memory)) {
-			StopForMemory("materialize_admission", requested_memory, retained_memory);
-			break;
+		idx_t requested_memory = 0;
+		if (!executor_.IsMaterialized(*source_op)) {
+			auto input_rows = MaxValue<idx_t>(ComputeBaseTableRows(*source_op), source_op->estimated_cardinality);
+			auto write_rows = static_cast<idx_t>(state_.Cardinality(table_id));
+			// The scheduler estimates using all transfer filters. If any of those
+			// only run after collection, estimate again with just the filters on the scan.
+			auto *scan = ScannerFilterSet::GetPushdownScan(*source_op);
+			vector<DirectFilterInfo> pushed;
+			bool has_residual = false;
+			for (auto &filter : cascade_filters_[table_id]) {
+				if (filter.bindings.size() != 1) {
+					has_residual = true;
+					continue;
+				}
+				auto binding = filter.bindings.front();
+				if (scan && ScannerFilterSet::GetPushdownType(*scan, binding)) {
+					pushed.push_back({filter.bindings, filter.filter});
+				} else {
+					has_residual = true;
+				}
+			}
+			if (has_residual) {
+				write_rows = estimator_->Estimate(*source_op, pushed);
+			}
+			auto rows = MinValue(input_rows, SaturatingMultiply(write_rows, 2));
+			requested_memory = EstimateCollectionMemory(rows, source_op->types);
+			if (!FitsMemoryBudget(retained_memory, requested_memory)) {
+				StopForMemory("materialize_admission", requested_memory, retained_memory);
+				break;
+			}
 		}
 
+		// Grow the reservation if actual collection allocations exceed the estimate.
+		// Sink workers serialize this callback when their collections grow.
+		idx_t reserved = requested_memory;
+		idx_t denied = 0;
+		auto reserve_collection = [&](idx_t allocated) {
+			if (allocated <= reserved) {
+				return true;
+			}
+			auto required = SaturatingAdd(retained_memory, allocated);
+			if (required <= memory_budget_) {
+				ResizeMemoryReservation(required);
+				if (memory_state_->GetReservation() >= required) {
+					reserved = allocated;
+					return true;
+				}
+			}
+			denied = allocated;
+			return false;
+		};
 		auto t_mat = bloom_timing ? SteadyClock::now() : SteadyClock::time_point {};
-		PrepareSourceTable(table_id);
+		PrepareSourceTable(table_id, reserve_collection);
+		if (denied) {
+			// The collector stopped early. Never build a filter over partial data.
+			executor_.Remove(*source_op);
+			StopForMemory("materialize_growth", denied, RetainedMemoryUsage());
+			break;
+		}
 		double round_mat = bloom_timing ? elapsed_ms(t_mat, SteadyClock::now()) : 0;
 		auto estimated_source_card = state_.Cardinality(table_id);
 		mat_ms += round_mat;
@@ -802,6 +829,7 @@ void ExcitationGraphManager::ExecuteTransfer() {
 		auto compaction_memory = source_scanner && source_scanner->NeedsCompaction() && source_scanner->GetData()
 		                             ? source_scanner->GetData()->AllocationSize()
 		                             : 0;
+		idx_t persistent_filter_memory = 0, temporary_filter_memory = 0;
 		if (source_scanner) {
 			EstimateFilterMemory(source_scanner->Count(), informative_candidates, persistent_filter_memory,
 			                     temporary_filter_memory);

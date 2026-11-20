@@ -192,7 +192,8 @@ TableTransferResult ExcitationGraphManager::GetTableResult(idx_t table_id, Logic
 // ExcitationGraphManager — Materialization helpers
 //===--------------------------------------------------------------------===//
 
-void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id) {
+void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id,
+                                                const std::function<bool(idx_t)> &reserve_collection) {
 	auto *op = table_operator_manager.GetTableOperator(source_table_id);
 	if (!op) {
 		return;
@@ -242,7 +243,7 @@ void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id) {
 	if (state_.HasCardinality(source_table_id)) {
 		estimated_rows = static_cast<idx_t>(state_.Cardinality(source_table_id));
 	}
-	executor_.EnsureMaterialized(*op, required, estimated_rows);
+	executor_.EnsureMaterialized(*op, required, estimated_rows, reserve_collection);
 	estimator_->Forget(*op);
 }
 

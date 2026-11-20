@@ -177,7 +177,8 @@ bool TransferExecutor::IsMaterialized(LogicalOperator &op) const {
 }
 
 TableScanner *TransferExecutor::EnsureMaterialized(LogicalOperator &op, const column_binding_set_t &required,
-                                                   optional_idx estimated_rows) {
+                                                   optional_idx estimated_rows,
+                                                   const std::function<bool(idx_t)> &reserve_collection) {
 	auto *scanner = Register(op);
 	if (scanner->IsMaterialized()) {
 		return scanner;
@@ -185,7 +186,7 @@ TableScanner *TransferExecutor::EnsureMaterialized(LogicalOperator &op, const co
 	if (!required.empty()) {
 		scanner->SetRequiredColumns(required);
 	}
-	scanner->Materialize(estimated_rows);
+	scanner->Materialize(estimated_rows, reserve_collection);
 	return scanner;
 }
 

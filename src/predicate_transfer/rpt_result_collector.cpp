@@ -14,8 +14,10 @@ namespace {
 
 class RPTResultCollector : public PhysicalResultCollector {
 public:
-	RPTResultCollector(PhysicalPlan &physical_plan, PreparedStatementData &data, bool parallel_p, bool batch_ordered_p)
-	    : PhysicalResultCollector(physical_plan, data), parallel(parallel_p), batch_ordered(batch_ordered_p) {
+	RPTResultCollector(PhysicalPlan &physical_plan, PreparedStatementData &data, bool parallel_p, bool batch_ordered_p,
+	                   const std::function<bool(idx_t)> &reserve_collection)
+	    : PhysicalResultCollector(physical_plan, data), parallel(parallel_p), batch_ordered(batch_ordered_p),
+	      reserve_collection(reserve_collection) {
 	}
 
 	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override;
@@ -40,11 +42,14 @@ private:
 
 	bool parallel;
 	bool batch_ordered;
+	std::function<bool(idx_t)> reserve_collection;
 };
 
 class RPTCollectorGlobalState : public GlobalSinkState {
 public:
 	mutex lock;
+	idx_t allocated = 0;
+	atomic<bool> admission_failed {false};
 	unique_ptr<ColumnDataCollection> collection;
 	//! Retain batches separately until they can be combined in source order.
 	map<idx_t, unique_ptr<ColumnDataCollection>> batches;
@@ -57,11 +62,16 @@ public:
 	unique_ptr<ColumnDataCollection> collection;
 	map<idx_t, unique_ptr<ColumnDataCollection>> batches;
 	ColumnDataAppendState append_state;
+	idx_t accounted = 0;
 	idx_t batch_index = DConstants::INVALID_INDEX;
 };
 
 SinkResultType RPTResultCollector::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &local = input.local_state.Cast<RPTCollectorLocalState>();
+	auto &global = input.global_state.Cast<RPTCollectorGlobalState>();
+	if (reserve_collection && global.admission_failed) {
+		return SinkResultType::FINISHED;
+	}
 	if (batch_ordered) {
 		auto batch_index = local.partition_info.batch_index.GetIndex();
 		if (batch_index != local.batch_index) {
@@ -69,12 +79,25 @@ SinkResultType RPTResultCollector::Sink(ExecutionContext &context, DataChunk &ch
 				D_ASSERT(local.batches.find(local.batch_index) == local.batches.end());
 				local.batches.emplace(local.batch_index, std::move(local.collection));
 				local.collection = CreateRPTCollection(context.client);
+				local.accounted = 0;
 				local.collection->InitializeAppend(local.append_state);
 			}
 			local.batch_index = batch_index;
 		}
 	}
 	local.collection->Append(local.append_state, chunk);
+	if (reserve_collection) {
+		auto allocated = local.collection->AllocationSize();
+		if (allocated > local.accounted) {
+			lock_guard<mutex> guard(global.lock);
+			global.allocated += allocated - local.accounted;
+			local.accounted = allocated;
+			if (global.admission_failed || !reserve_collection(global.allocated)) {
+				global.admission_failed = true;
+				return SinkResultType::FINISHED;
+			}
+		}
+	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -141,13 +164,15 @@ unique_ptr<QueryResult> RPTResultCollector::GetResult(GlobalSinkState &state) co
 
 } // namespace
 
-unique_ptr<PhysicalOperator> GetRPTResultCollector(ClientContext &context, PreparedStatementData &data) {
+unique_ptr<PhysicalOperator> GetRPTResultCollector(ClientContext &context, PreparedStatementData &data,
+                                                   const std::function<bool(idx_t)> &reserve_collection) {
 	auto &root = data.physical_plan->Root();
 	// Preserve source order without serializing scans that supply batch indexes.
 	// Collections retain BufferAllocator accounting and merge in batch order.
 	auto preserve_order = PhysicalPlanGenerator::PreserveInsertionOrder(context, root);
 	auto batch_ordered = preserve_order && PhysicalPlanGenerator::UseBatchIndex(context, root);
-	return make_uniq<RPTResultCollector>(*data.physical_plan, data, !preserve_order || batch_ordered, batch_ordered);
+	return make_uniq<RPTResultCollector>(*data.physical_plan, data, !preserve_order || batch_ordered,
+	                                     batch_ordered, reserve_collection);
 }
 
 } // namespace duckdb

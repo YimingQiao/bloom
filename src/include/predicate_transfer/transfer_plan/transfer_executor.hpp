@@ -34,7 +34,8 @@ public:
 	//! must attach cascade filters via AttachFilterToScanner *before*
 	//! calling this so they can be pushed into the underlying Get.
 	TableScanner *EnsureMaterialized(LogicalOperator &op, const column_binding_set_t &required,
-	                                 optional_idx estimated_rows = optional_idx());
+	                                 optional_idx estimated_rows = optional_idx(),
+	                                                                            const std::function<bool(idx_t)> &reserve_collection = {});
 
 	//! Registered AND materialized. Use this over Has() when the caller
 	//! needs actual in-memory data.

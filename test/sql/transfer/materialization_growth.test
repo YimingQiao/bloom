@@ -1,0 +1,53 @@
+# name: test/sql/transfer/materialization_growth.test
+# description: A wide source that outgrows its initial reservation must never publish partial filters
+# group: [transfer]
+
+require bloom
+
+load {TEST_DIR}/bloom_materialization_growth.db
+
+statement ok
+CREATE TABLE src AS
+SELECT i::INTEGER k, i%5=0 keep, repeat(md5(i::VARCHAR), 128) txt FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE dest AS SELECT i::INTEGER k FROM range(50000) t(i);
+
+statement ok
+CHECKPOINT;
+
+restart
+
+statement ok
+SET threads=1;
+
+statement ok
+SET bloom_late_materialize=false;
+
+statement ok
+SET bloom_sample_mode='instant';
+
+statement ok
+SET bloom_instant_access='scattered';
+
+statement ok
+SET bloom_instant_access_points=4;
+
+statement ok
+SET bloom_instant_rows_per_access=64;
+
+statement ok
+SET memory_limit='64MB';
+
+query II
+SELECT count(*), sum(length(txt)) FROM src JOIN dest USING(k) WHERE keep;
+----
+10000	40960000
+
+statement ok
+SET memory_limit='256MB';
+
+query II
+SELECT count(*), sum(length(txt)) FROM src JOIN dest USING(k) WHERE keep;
+----
+10000	40960000

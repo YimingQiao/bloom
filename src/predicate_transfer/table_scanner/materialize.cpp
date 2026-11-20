@@ -225,7 +225,8 @@ TableMaterialization::TableMaterialization(Optimizer &optimizer, ClientContext &
 //===--------------------------------------------------------------------===//
 
 //! Helper: execute a plan via Executor and store the result in data_.
-bool TableMaterialization::ExecutePlan(unique_ptr<LogicalOperator> plan_copy) {
+bool TableMaterialization::ExecutePlan(unique_ptr<LogicalOperator> plan_copy,
+                                       const std::function<bool(idx_t)> &reserve_collection) {
 	auto total_start = MaterializeClock::now();
 	auto log_timing = LogEnabled();
 	auto col_types = plan_copy->types;
@@ -252,7 +253,7 @@ bool TableMaterialization::ExecutePlan(unique_ptr<LogicalOperator> plan_copy) {
 	auto previous_profiler = client_data.profiler;
 	client_data.profiler = make_shared_ptr<QueryProfiler>(context_);
 	Executor executor(context_);
-	auto collector = GetRPTResultCollector(context_, stmt_data);
+	auto collector = GetRPTResultCollector(context_, stmt_data, reserve_collection);
 	executor.Initialize(std::move(collector));
 	auto executor_init_end = MaterializeClock::now();
 
@@ -527,7 +528,8 @@ static bool ShouldDeferPayload(ClientContext &context, LogicalOperator &plan, Lo
 	return use_late;
 }
 
-void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx estimated_rows) {
+void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx estimated_rows,
+                                       const std::function<bool(idx_t)> &reserve_collection) {
 	auto total_start = MaterializeClock::now();
 	auto log_timing = LogEnabled();
 	// Already-materialized CHUNK_GET leaves are set up in the constructor;
@@ -636,7 +638,7 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 	auto after_log_end = MaterializeClock::now();
 
 	// Step 3: Execute the (possibly modified) subtree.
-	if (!ExecutePlan(std::move(plan_copy))) {
+	if (!ExecutePlan(std::move(plan_copy), reserve_collection)) {
 		return;
 	}
 	auto execute_plan_end = MaterializeClock::now();

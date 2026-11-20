@@ -96,7 +96,7 @@ private:
 	void PropagateZeroCardinality(idx_t table_id, const vector<shared_ptr<GraphEdge>> &candidates);
 
 	// Manager-side helpers coordinating TransferExecutor
-	void PrepareSourceTable(idx_t source_table_id);
+	void PrepareSourceTable(idx_t source_table_id, const std::function<bool(idx_t)> &reserve_collection);
 	void GenerateJoinStageExecutionPlan();
 
 	vector<shared_ptr<GraphEdge>> ActivateTables(idx_t source_table_id, const vector<shared_ptr<GraphEdge>> &edges);

@@ -28,7 +28,8 @@ public:
 	                     bool enable_late_materialization);
 
 	void SetRequiredColumns(const column_binding_set_t &bindings);
-	void Materialize(ScannerFilterSet &filters, optional_idx estimated_rows = optional_idx());
+	void Materialize(ScannerFilterSet &filters, optional_idx estimated_rows = optional_idx(),
+	                 const std::function<bool(idx_t)> &reserve_collection = {});
 
 	void InitScanChunk(DataChunk &chunk) const;
 	bool Scan(DataChunk &chunk);
@@ -68,7 +69,7 @@ public:
 	}
 
 private:
-	bool ExecutePlan(unique_ptr<LogicalOperator> plan);
+	bool ExecutePlan(unique_ptr<LogicalOperator> plan, const std::function<bool(idx_t)> &reserve_collection);
 	bool LogEnabled() const;
 
 	Optimizer &optimizer_;
