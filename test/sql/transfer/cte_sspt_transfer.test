@@ -122,3 +122,36 @@ SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
 WHERE event='transfer' AND source_table LIKE '%.fact' AND destination_table='CTE_SCAN';
 ----
 true
+
+# A range-only condition in the consumer cannot carry a key. Its CTE producer
+# still has an independent equality edge from the selective fact to dim.
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+WITH x AS MATERIALIZED (
+    SELECT d.k,d.v FROM fact f JOIN dim d ON f.k=d.k WHERE f.part=3
+)
+SELECT count(*) FROM (SELECT k,sum(v) s FROM x GROUP BY k) g
+WHERE s > (SELECT min(v) FROM x);
+----
+2048
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom') WHERE event='transfer'
+AND source_table LIKE '%.fact' AND destination_table LIKE '%.dim';
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM small a JOIN small b ON a.k>b.k;
+----
+499500
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+0

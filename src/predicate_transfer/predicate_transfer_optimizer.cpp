@@ -188,47 +188,6 @@ static bool HasSetOperator(const LogicalOperator &op, bool &contains_union_all) 
 	return false;
 }
 
-static bool IsRangeInequality(ExpressionType comparison_type) {
-	return comparison_type == ExpressionType::COMPARE_LESSTHAN ||
-	       comparison_type == ExpressionType::COMPARE_GREATERTHAN ||
-	       comparison_type == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
-	       comparison_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
-}
-
-//! Pure range-inequality join at or below `op`, with the same CTE-boundary
-//! behaviour. A mixed join with at least one equality key is not pure: Bloom can
-//! still use its equality graph while ignoring the range condition.
-static bool HasPureInequalityJoin(const LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
-	    op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
-		return op.children.size() > 1 && HasPureInequalityJoin(*op.children[1]);
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		auto &join = op.Cast<LogicalComparisonJoin>();
-		bool has_range_inequality = false;
-		bool has_equality = false;
-		for (auto &cond : join.conditions) {
-			if (cond.IsComparison()) {
-				auto cmp = cond.GetComparisonType();
-				if (IsRangeInequality(cmp)) {
-					has_range_inequality = true;
-				} else if (cmp == ExpressionType::COMPARE_EQUAL || cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-					has_equality = true;
-				}
-			}
-		}
-		if (has_range_inequality && !has_equality) {
-			return true;
-		}
-	}
-	for (auto &child : op.children) {
-		if (HasPureInequalityJoin(*child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool IsJoinNode(const LogicalOperator &op) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -526,8 +485,6 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::OptimizeScope(unique_ptr
 	bool contains_union_all = false;
 	if (config.skip_on_set_operator && HasSetOperator(*plan, contains_union_all)) {
 		skip_reason = "set_operator";
-	} else if (config.skip_on_inequality_join && HasPureInequalityJoin(*plan)) {
-		skip_reason = "pure_inequality_join";
 	} else if (config.skip_left_deep_join_tree && IsLeftDeepJoinTree(*plan, optimizer.context)) {
 		skip_reason = "left_deep_join_tree";
 	}
