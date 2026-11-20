@@ -622,22 +622,21 @@ idx_t SamplingCardinalityEstimator::EstimateOnSample(TableSampleManager::Entry &
 	// locally_filtered).
 	vector<ScannerFilterSet::Entry> bf_filters;
 	for (auto &bf : filters) {
-		if (!bf.filter) {
-			continue;
-		}
-		idx_t chunk_col = DConstants::INVALID_INDEX;
-		for (idx_t i = 0; i < sample.output_bindings.size(); i++) {
-			if (sample.output_bindings[i] == bf.binding) {
-				chunk_col = i;
-				break;
-			}
-		}
-		if (chunk_col == DConstants::INVALID_INDEX) {
+		if (!bf.filter || bf.bindings.empty()) {
 			continue;
 		}
 		ScannerFilterSet::Entry e;
-		e.bindings.push_back(bf.binding);
-		e.chunk_cols.push_back(chunk_col);
+		for (const auto &binding : bf.bindings) {
+			auto it = std::find(sample.output_bindings.begin(), sample.output_bindings.end(), binding);
+			if (it == sample.output_bindings.end()) {
+				break;
+			}
+			e.chunk_cols.push_back(it - sample.output_bindings.begin());
+		}
+		if (e.chunk_cols.size() != bf.bindings.size()) {
+			continue;
+		}
+		e.bindings = bf.bindings;
 		e.filter = bf.filter;
 		bf_filters.push_back(std::move(e));
 	}

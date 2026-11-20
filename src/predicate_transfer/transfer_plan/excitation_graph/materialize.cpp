@@ -124,7 +124,7 @@ void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 				}
 				// A full-width materialization is the final scan even without a
 				// row-id bitmap. A pruned one needs the bitmap; if it could not be
-				// built, forward its single-column filters to the original scan.
+				// built, forward its transfer filters to the original scan.
 				if (!scanner->IsPruned() || bitmap) {
 					continue;
 				}
@@ -139,19 +139,12 @@ void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 			}
 		}
 
-		// Non-materialized destinations stay on the disk-scan path: forward
-		// only single-column cascade filters so RewriteQueryPlan can push
-		// them into LogicalGet. Composite-key filters cannot be expressed
-		// per-column, but the destination always materialises so we never
-		// hit this branch with a composite anyway (the materialized branch
-		// above handles them via the in-memory scanner).
+		// Keep the tuple intact: single keys can be pushed into the scan, while
+		// composite filters probe the scan output before it reaches the join.
 		auto &direct = direct_filters_[table_id];
-		direct.reserve(direct.size() + cascade_filters.size());
+		direct.reserve(cascade_filters.size());
 		for (auto &cf : cascade_filters) {
-			if (cf.bindings.size() != 1) {
-				continue;
-			}
-			direct.push_back({cf.bindings.front(), cf.filter});
+			direct.push_back({cf.bindings, cf.filter});
 		}
 	}
 }
@@ -187,7 +180,7 @@ TableTransferResult ExcitationGraphManager::GetTableResult(idx_t table_id, Logic
 	if (rid_it != row_id_filters_.end()) {
 		rid = rid_it->second;
 	}
-	const vector<DirectFilterInfo> *df = nullptr;
+	const vector<ScanTransferFilter> *df = nullptr;
 	auto df_it = direct_filters_.find(table_id);
 	if (df_it != direct_filters_.end()) {
 		df = &df_it->second;

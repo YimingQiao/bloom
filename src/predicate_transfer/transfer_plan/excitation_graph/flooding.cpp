@@ -526,17 +526,10 @@ void ExcitationGraphManager::UpdateNeighborCardinalities(const vector<shared_ptr
 		if (!dest_op) {
 			continue;
 		}
-		// Single-column cascade filters become direct filters for the
-		// cardinality oracle. Composite-key filters cannot be expressed as
-		// per-column TableFilters, so we skip them here — they only
-		// participate via the materialized scanner path.
 		vector<DirectFilterInfo> direct_filters;
 		direct_filters.reserve(dest_filters.size());
 		for (auto &dest_filter : dest_filters) {
-			if (dest_filter.bindings.size() != 1) {
-				continue;
-			}
-			direct_filters.push_back({dest_filter.bindings.front(), dest_filter.filter});
+			direct_filters.push_back({dest_filter.bindings, dest_filter.filter});
 		}
 
 		auto *dest_scanner = executor_.Find(*dest_op);

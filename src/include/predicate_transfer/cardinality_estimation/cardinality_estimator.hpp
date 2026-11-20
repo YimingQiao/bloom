@@ -6,7 +6,7 @@
 namespace duckdb {
 
 struct DirectFilterInfo {
-	ColumnBinding binding;
+	vector<ColumnBinding> bindings;
 	shared_ptr<RPTFilter> filter;
 };
 

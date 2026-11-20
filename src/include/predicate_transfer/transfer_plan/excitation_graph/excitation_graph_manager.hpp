@@ -17,6 +17,11 @@ namespace duckdb {
 
 class TemporaryMemoryState;
 
+struct ScanTransferFilter {
+	vector<ColumnBinding> bindings;
+	shared_ptr<RPTFilter> filter;
+};
+
 //! Per-table rewrite decision returned by GetTableResult(). RewriteQueryPlan
 //! dispatches on `kind`: Empty → LogicalEmptyResult; MemoryScan →
 //! BuildMemoryScan(*scanner); DefaultScan → keep op, inject filters into leaf Get.
@@ -25,7 +30,7 @@ struct TableTransferResult {
 	Kind kind;
 	TableScanner *scanner;                          // MemoryScan only
 	shared_ptr<RPTFilter> row_id_filter;            // DefaultScan (nullable)
-	const vector<DirectFilterInfo> *direct_filters; // DefaultScan (nullable)
+	const vector<ScanTransferFilter> *direct_filters; // DefaultScan (nullable)
 	bool owns_materialized_data = false;            // MemoryScan only
 };
 
@@ -115,7 +120,7 @@ private:
 	// Cascade / output state (scanners live in executor_)
 	unordered_map<idx_t, vector<CascadeFilter>> cascade_filters_;
 	unordered_map<idx_t, shared_ptr<RPTFilter>> row_id_filters_;
-	unordered_map<idx_t, vector<DirectFilterInfo>> direct_filters_;
+	unordered_map<idx_t, vector<ScanTransferFilter>> direct_filters_;
 	RPTFilterCache filter_cache_;
 	unordered_map<const RPTFilter *, LineageTracker::Snapshot> acceptance_lineage_;
 

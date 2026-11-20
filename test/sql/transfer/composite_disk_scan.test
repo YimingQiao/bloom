@@ -1,0 +1,44 @@
+# name: test/sql/transfer/composite_disk_scan.test
+# description: Probe a transfer filter on the ordered pair of columns above a disk scan
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=1;
+
+statement ok
+SET bloom_sample_mode='instant';
+
+statement ok
+SET bloom_sample_seed=2;
+
+# Excite the selective dimension, but keep the fact table on its disk-scan path.
+statement ok
+SET bloom_excitation_threshold=0.5;
+
+statement ok
+CREATE TABLE dim AS SELECT i::INTEGER a, (i%37)::BIGINT b, i%5=0 keep FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE fact AS SELECT ((5*(i%20000) + i//100000)%37)::BIGINT b, i::INTEGER payload, (5*(i%20000))::INTEGER a FROM range(120000) t(i);
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_composite_disk_scan.json';
+
+query II
+SELECT count(*), sum(f.payload) FROM fact f JOIN dim d ON f.b=d.b AND f.a=d.a WHERE d.keep;
+----
+100000	4999950000
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_matches(content, '__internal_bloom_rpt_filter\(#[0-9]+, #[0-9]+\)')
+FROM read_text('{TEST_DIR}/bloom_composite_disk_scan.json');
+----
+true

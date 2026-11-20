@@ -10,6 +10,7 @@ class ExtensionLoader;
 //! Adapts a Bloom-owned bloom or bitmap filter to DuckDB's expression table-filter API.
 class RPTTableFilter {
 public:
+	static unique_ptr<Expression> MakeComposite(shared_ptr<RPTFilter> filter, vector<unique_ptr<Expression>> arguments);
 	static void RegisterFunction(ExtensionLoader &loader);
 
 	RPTTableFilter(shared_ptr<RPTFilter> filter, LogicalType input_type)

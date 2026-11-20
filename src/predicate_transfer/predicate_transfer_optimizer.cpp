@@ -606,7 +606,7 @@ static unique_ptr<LogicalOperator> BuildMemoryScan(ExcitationGraphManager &manag
 
 static void InjectDefaultScanFilters(ExcitationGraphManager &manager, unique_ptr<LogicalOperator> &op,
                                      const shared_ptr<RPTFilter> &row_id_filter,
-                                     const vector<DirectFilterInfo> *direct_filters) {
+                                     const vector<ScanTransferFilter> *direct_filters) {
 	auto *get = ScannerFilterSet::GetPushdownScan(*op);
 
 	if (row_id_filter && get) {
@@ -643,20 +643,36 @@ static void InjectDefaultScanFilters(ExcitationGraphManager &manager, unique_ptr
 	auto output_bindings = op->GetColumnBindings();
 	vector<unique_ptr<Expression>> expressions;
 	for (auto &df : *direct_filters) {
-		auto key_type = get ? ScannerFilterSet::GetPushdownType(*get, df.binding) : nullptr;
+		if (df.bindings.size() > 1) {
+			vector<unique_ptr<Expression>> keys;
+			for (const auto &binding : df.bindings) {
+				auto it = std::find(output_bindings.begin(), output_bindings.end(), binding);
+				if (it == output_bindings.end()) {
+					break;
+				}
+				keys.push_back(make_uniq<BoundColumnRefExpression>(op->types[it - output_bindings.begin()], binding));
+			}
+			if (keys.size() == df.bindings.size()) {
+				expressions.push_back(RPTTableFilter::MakeComposite(manager.RetainFilterForExecution(df.filter),
+				                                                    std::move(keys)));
+			}
+			continue;
+		}
+		const auto &binding = df.bindings.front();
+		auto key_type = get ? ScannerFilterSet::GetPushdownType(*get, binding) : nullptr;
 		if (key_type) {
 			auto retained_filter = manager.RetainFilterForExecution(df.filter);
-			get->table_filters.PushFilter(df.binding.column_index,
+			get->table_filters.PushFilter(binding.column_index,
 			                              RPTTableFilter::MakeOptional(std::move(retained_filter), *key_type));
 			continue;
 		}
 		// The binding belongs to the subtree's output. Evaluate there instead
 		// of treating its column number as a position in an unrelated scan.
 		for (idx_t i = 0; i < output_bindings.size(); i++) {
-			if (output_bindings[i] == df.binding) {
+			if (output_bindings[i] == binding) {
 				auto retained_filter = manager.RetainFilterForExecution(df.filter);
 				auto filter = RPTTableFilter(std::move(retained_filter), op->types[i]).GetFilter();
-				BoundColumnRefExpression column(op->types[i], df.binding);
+				BoundColumnRefExpression column(op->types[i], binding);
 				expressions.push_back(filter->ToExpression(column));
 				break;
 			}
