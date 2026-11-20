@@ -213,6 +213,23 @@ void LogBloomMemoryStopped(ClientContext &context, const char *phase, bool whole
 	                                                   std::move(fields), info));
 }
 
+void LogBloomCTEMaterialized(ClientContext &context, idx_t producer, idx_t rows, idx_t consumers,
+                             idx_t restricted_inputs) {
+	auto logger = GetBloomLogger(context);
+	if (!logger) {
+		return;
+	}
+	child_list_t<Value> fields = {
+	    {"event_sequence", Value::UBIGINT(NextBloomLogSequence(context))},
+	    {"source_table_id", Value::UBIGINT(producer)},
+	    {"source_rows", Value::UBIGINT(rows)},
+	};
+	vector<pair<string, string>> info = {{"consumers", to_string(consumers)},
+	                                     {"restricted_inputs", to_string(restricted_inputs)}};
+	logger->WriteLog(BloomLogType::NAME, BloomLogType::LEVEL,
+	                 BloomLogType::ConstructLogMessage("cte_materialized", "cte", "complete", std::move(fields), info));
+}
+
 void LogBloomTransfer(ClientContext &context, idx_t round, idx_t step_id, idx_t source_table_id,
                       const string &source_table, idx_t destination_table_id, const string &destination_table,
                       idx_t source_rows, idx_t destination_rows_before, idx_t destination_rows_after, idx_t key_count,

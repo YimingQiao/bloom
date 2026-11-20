@@ -528,6 +528,25 @@ static bool ShouldDeferPayload(ClientContext &context, LogicalOperator &plan, Lo
 	return use_late;
 }
 
+// LogicalOperator::Copy serializes the plan; runtime filter bind data is process-local.
+// Copy scan filters through their expression-level Copy() to retain the actual filter owners.
+static void CopyLiveScanFilters(LogicalOperator &source, LogicalOperator &copy) {
+	D_ASSERT(source.type == copy.type && source.children.size() == copy.children.size());
+	if (source.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &filters = source.Cast<LogicalGet>().table_filters;
+		if (filters.HasFilters()) {
+			copy.Cast<LogicalGet>().table_filters = std::move(*filters.Copy());
+		}
+	}
+	if (source.type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (idx_t i = 0; i < source.expressions.size(); ++i) {
+			copy.expressions[i] = source.expressions[i]->Copy();
+		}
+	}
+	for (idx_t i = 0; i < source.children.size(); ++i) {
+		CopyLiveScanFilters(*source.children[i], *copy.children[i]);
+	}
+}
 void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx estimated_rows,
                                        const std::function<bool(idx_t)> &reserve_collection) {
 	auto total_start = MaterializeClock::now();
@@ -539,6 +558,7 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 	}
 
 	auto plan_copy = table_op_.Copy(context_);
+	CopyLiveScanFilters(table_op_, *plan_copy);
 	AddMaterializationRangePruning(*plan_copy);
 	auto copy_end = MaterializeClock::now();
 	if (log_timing) {

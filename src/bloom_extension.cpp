@@ -273,6 +273,10 @@ void BloomOptimizerExtension::Optimize(OptimizerExtensionInput &input, unique_pt
 	if (input.context.TryGetCurrentSetting("bloom_excitation_mode", setting)) {
 		config.excitation_mode = ReadExcitationMode(setting);
 	}
+	if (input.context.TryGetCurrentSetting("bloom_cte_lifting", setting)) {
+		config.enable_materialized_cte_lifting = setting.GetValue<bool>();
+	}
+
 	if (input.context.TryGetCurrentSetting("bloom_late_materialize", setting)) {
 		config.late_materialize_flag = setting.GetValue<bool>();
 	}
@@ -360,6 +364,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "bloom_excitation_mode",
 	    "Repeated-transfer information criterion: 'table_size' or exact 'join_key_ndv' equality domains",
 	    LogicalType::VARCHAR, Value(EnvStringDefault("BLOOM_EXCITATION_MODE", "table_size")), ValidateExcitationMode);
+	config.AddExtensionOption("bloom_cte_lifting", "Eagerly materialize eligible CTEs so their results can send filters",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	config.AddExtensionOption("bloom_late_min_byte_ratio", "Threshold for selectivity-adjusted deferred bytes per retained byte in the width-based late materialization rule",
 	                          LogicalType::DOUBLE, Value::DOUBLE(2.0),
 	                          [](ClientContext &, SetScope, Value &v) {

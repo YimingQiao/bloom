@@ -1,7 +1,9 @@
 #include "predicate_transfer/materialized_cte_lifter.hpp"
+#include "predicate_transfer/bloom_log.hpp"
 #include "predicate_transfer/rpt_result_collector.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
 
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -12,63 +14,140 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "predicate_transfer/predicate_transfer_optimizer.hpp"
+#include "predicate_transfer/join_graph/filter_target.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 
 namespace duckdb {
 
-//! A CTE is "self-selective" when a FILTER sits above a GROUP BY on the
-//! left spine — the aggregation already compresses rows and the filter
-//! drops them further, so Bloom materialisation of the internals rarely
-//! pays off.
-//! Any AGGREGATE_AND_GROUP_BY anywhere in the subtree.
-static bool ContainsAggregate(const LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+static bool ReferencesCTE(const LogicalOperator &op, TableIndex target) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF && op.Cast<LogicalCTERef>().cte_index == target) {
 		return true;
 	}
 	for (auto &child : op.children) {
-		if (ContainsAggregate(*child)) {
+		if (ReferencesCTE(*child, target)) {
 			return true;
 		}
 	}
 	return false;
 }
 
-static bool IsFilterOverAggregate(const LogicalOperator &op) {
-	const LogicalOperator *cur = &op;
-	while (cur) {
-		if (cur->type == LogicalOperatorType::LOGICAL_FILTER) {
-			const LogicalOperator *below = cur;
-			while (!below->children.empty()) {
-				below = below->children[0].get();
-				auto bt = below->type;
-				if (bt == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-					return true;
-				}
-				if (bt != LogicalOperatorType::LOGICAL_PROJECTION && bt != LogicalOperatorType::LOGICAL_FILTER) {
-					break;
-				}
-			}
-		}
-		if (cur->children.empty()) {
-			break;
-		}
-		cur = cur->children[0].get();
-	}
-	return false;
-}
-
-static bool ContainsCTERef(const LogicalOperator &op) {
+static bool HasFreeCTERef(const LogicalOperator &op, unordered_set<TableIndex> &bound) {
 	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
-		return true;
+		return !bound.count(op.Cast<LogicalCTERef>().cte_index);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		if (HasFreeCTERef(*op.children[0], bound)) {
+			return true;
+		}
+		auto id = op.Cast<LogicalMaterializedCTE>().table_index;
+		bound.insert(id);
+		auto unresolved = HasFreeCTERef(*op.children[1], bound);
+		bound.erase(id);
+		return unresolved;
 	}
 	for (auto &child : op.children) {
-		if (ContainsCTERef(*child)) {
+		if (HasFreeCTERef(*child, bound)) {
 			return true;
 		}
 	}
 	return false;
 }
 
-unique_ptr<LogicalOperator> MaterializedCTELifter::Lift(unique_ptr<LogicalOperator> op) {
+// WITH a, b AS (... FROM a) can optimize b before a when all uses of
+// a are inside b. Move the original definition, retaining its shared identity.
+static unique_ptr<LogicalOperator> *SoleDependentDefinition(LogicalOperator &body, TableIndex id) {
+	auto *node = &body;
+	while (true) {
+		if (node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			node = node->children[0].get();
+			continue;
+		}
+		if (node->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			return nullptr;
+		}
+		if (ReferencesCTE(*node->children[0], id)) {
+			return ReferencesCTE(*node->children[1], id) ? nullptr : &node->children[0];
+		}
+		node = node->children[1].get();
+	}
+}
+
+using ConsumerSlots = vector<unique_ptr<LogicalOperator> *>;
+
+// Collect every use for the OR-of-consumers rule, even when a use is outside
+// the schedulable outer graph. In that case local demand is still available.
+static bool FindConsumers(unique_ptr<LogicalOperator> &node, TableIndex cte, ConsumerSlots &slots, bool visible = true,
+                          bool above_joins = true) {
+	if (node->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		if (node->Cast<LogicalCTERef>().cte_index != cte) {
+			return true;
+		}
+		slots.push_back(&node);
+		return visible;
+	}
+	if (node->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		const bool producer = FindConsumers(node->children[0], cte, slots, false);
+		const bool consumer = FindConsumers(node->children[1], cte, slots, visible, above_joins);
+		return producer && consumer;
+	}
+	switch (node->type) {
+	case LogicalOperatorType::LOGICAL_UNION:
+		visible &= node->Cast<LogicalSetOperation>().setop_all;
+		break;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		visible &= node->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER;
+		above_joins = false;
+		break;
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		visible &= above_joins;
+		break;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		break;
+	default:
+		visible = false;
+		break;
+	}
+	bool all_visible = true;
+	for (auto &child : node->children) {
+		if (!FindConsumers(child, cte, slots, visible, above_joins)) {
+			all_visible = false;
+		}
+	}
+	return all_visible;
+}
+
+unique_ptr<ColumnDataCollection> MaterializedCTELifter::MaterializeDefinition(unique_ptr<LogicalOperator> definition) {
+	PredicateTransferOptimizer sub_optimizer(optimizer, context, config);
+	return ExecutePlan(sub_optimizer.Optimize(std::move(definition)));
+}
+
+void MaterializedCTELifter::Materialize(PendingCTE &group, const vector<ScanTransferFilter> &filters) {
+	D_ASSERT(group.definition && !group.scans.empty());
+	auto restricted_inputs =
+	    PushCTEPredicates(group.definition, group.scans, filters, group.predicates, config.log_transfer_steps);
+	auto data = MaterializeDefinition(std::move(group.definition));
+	auto rows = data->Count();
+	group.scans.front()->collection->Swap(*data);
+	for (auto *ref : group.scans) {
+		ref->SetEstimatedCardinality(rows);
+	}
+	group.predicates.clear();
+	LogBloomCTEMaterialized(context, group.id.index, rows, group.scans.size(), restricted_inputs);
+}
+
+void MaterializedCTELifter::MaterializeRemaining() {
+	for (auto &group : pending) {
+		if (group.definition) {
+			Materialize(group, {});
+		}
+	}
+}
+
+unique_ptr<LogicalOperator> MaterializedCTELifter::Lift(unique_ptr<LogicalOperator> op, bool scope_root) {
 	if (!op) {
 		return op;
 	}
@@ -79,46 +158,26 @@ unique_ptr<LogicalOperator> MaterializedCTELifter::Lift(unique_ptr<LogicalOperat
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 		for (auto &child : op->children) {
-			child = Lift(std::move(child));
+			bool same_scope = scope_root && op->children.size() == 1 &&
+			                  (op->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+			                   op->type == LogicalOperatorType::LOGICAL_ORDER_BY);
+			child = Lift(std::move(child), same_scope);
 		}
 		return op;
 	}
-
-	// TODO(pattern-A): when children[0] contains a nested MATERIALIZED_CTE
-	// (rare; only occurs when SQL nests a WITH inside another WITH's definition
-	// body, e.g. `WITH outer AS (WITH inner AS (...) SELECT FROM inner) ...`),
-	// that inner CTE is NOT lifted by this walker — it stays as a normal
-	// MATERIALIZED_CTE node and DuckDB executes it at runtime via PhysicalCTE.
-	// Correctness is preserved; we just miss the opportunity to run PT on the
-	// inner CTE's definition. Revisit if this pattern shows up in a workload.
-	//
-	// For the common case (sibling chain, nesting only on the right spine),
-	// children[0] is already self-contained at this point.
 
 	auto &mat_cte = op->Cast<LogicalMaterializedCTE>();
 	auto cte_index = mat_cte.table_index;
 
 	// A definition that still refers to an earlier, retained CTE is not
 	// self-contained and cannot be executed during optimization.
-	if (ContainsCTERef(*op->children[0])) {
+	unordered_set<TableIndex> bound;
+	if (HasFreeCTERef(*op->children[0], bound)) {
 		if (config.log_transfer_steps) {
 			fprintf(stderr, "[Bloom-Excitation] CTE %llu retained: unresolved_cte_dependency\n",
 			        static_cast<unsigned long long>(cte_index.index));
 		}
-		op->children[1] = Lift(std::move(op->children[1]));
-		return op;
-	}
-
-	// Eagerly lifting aggregate CTEs can be much more expensive even when
-	// their operators are executor-safe. Keep them in DuckDB's runtime plan.
-	bool skip_for_aggregate = (config.skip_cte_with_filter_agg && IsFilterOverAggregate(*op->children[0])) ||
-	                          (config.skip_cte_with_agg && ContainsAggregate(*op->children[0]));
-	if (skip_for_aggregate) {
-		if (config.log_transfer_steps) {
-			fprintf(stderr, "[Bloom-Excitation] CTE %llu retained: aggregate_cte_not_eagerly_lifted\n",
-			        static_cast<unsigned long long>(cte_index.index));
-		}
-		op->children[1] = Lift(std::move(op->children[1]));
+		op->children[1] = Lift(std::move(op->children[1]), false);
 		return op;
 	}
 
@@ -129,53 +188,60 @@ unique_ptr<LogicalOperator> MaterializedCTELifter::Lift(unique_ptr<LogicalOperat
 			fprintf(stderr, "[Bloom-Excitation] CTE %llu retained: %s\n",
 			        static_cast<unsigned long long>(cte_index.index), unsafe_reason);
 		}
-		op->children[1] = Lift(std::move(op->children[1]));
+		op->children[1] = Lift(std::move(op->children[1]), false);
 		return op;
 	}
 
-	unique_ptr<LogicalOperator> cte_def = std::move(op->children[0]);
-	PredicateTransferOptimizer sub_optimizer(optimizer, context, config);
-	cte_def = sub_optimizer.Optimize(std::move(cte_def));
-
-	// 2. Execute the (possibly optimized) definition.
-	auto collection = ExecutePlan(std::move(cte_def));
-	D_ASSERT(collection);
-	shared_ptr<ColumnDataCollection> shared_data(collection.release());
-
-	// 3. Rewrite all CTE_REFs inside children[1] that point at this CTE.
-	op->children[1] = ReplaceCTERefs(std::move(op->children[1]), cte_index, shared_data);
-
-	// 4. Recurse: walk down the right spine to lift any nested MATERIALIZED_CTE
-	//    whose body has now become self-contained.
-	return Lift(std::move(op->children[1]));
-}
-
-unique_ptr<LogicalOperator> MaterializedCTELifter::ReplaceCTERefs(unique_ptr<LogicalOperator> op,
-                                                                  TableIndex target_cte_index,
-                                                                  const shared_ptr<ColumnDataCollection> &shared_data) {
-	if (!op) {
-		return op;
-	}
-	if (op->type == LogicalOperatorType::LOGICAL_CTE_REF) {
-		auto &cte_ref = op->Cast<LogicalCTERef>();
-		if (cte_ref.cte_index == target_cte_index) {
-			// Use the CTE_REF's own table_index so upstream column references
-			// (which use that index) keep resolving. Default 0..N column
-			// bindings match LogicalCTERef's defaults.
-			optionally_owned_ptr<ColumnDataCollection> owned(shared_data);
-			return make_uniq<LogicalColumnDataGet>(cte_ref.table_index, cte_ref.chunk_types, std::move(owned));
+	if (scope_root) {
+		if (auto *dependent = SoleDependentDefinition(*op->children[1], cte_index)) {
+			auto body = std::move(op->children[1]);
+			op->children[1] = std::move(*dependent);
+			*dependent = std::move(op);
+			return Lift(std::move(body), true);
 		}
+	}
+
+	ConsumerSlots slots;
+	const bool all_visible = FindConsumers(op->children[1], cte_index, slots);
+	auto &definition = *op->children[0];
+	definition.ResolveOperatorTypes();
+	bool compatible = !slots.empty();
+	for (auto *slot : slots) {
+		compatible &= (*slot)->Cast<LogicalCTERef>().chunk_types == definition.types;
+	}
+	// A consumer with a different layout must retain its native producer.
+	if (!compatible) {
 		return op;
 	}
-	// Do not descend into nested RECURSIVE_CTE subtrees — they have their own
-	// scope and CTE_REFs there belong to the recursive CTE itself.
-	if (op->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
-		return op;
+
+	bool can_handoff = false;
+	for (auto binding : definition.GetColumnBindings()) {
+		if (!predicate_transfer_graph::FindPredicateTargets(definition, binding).empty()) {
+			can_handoff = true;
+			break;
+		}
 	}
-	for (auto &child : op->children) {
-		child = ReplaceCTERefs(std::move(child), target_cte_index, shared_data);
+	PendingCTE group;
+	group.id = cte_index;
+	group.definition = std::move(op->children[0]);
+	if (can_handoff) {
+		CollectCTEPredicates(*op->children[1], cte_index, group.predicates);
 	}
-	return op;
+	auto data = make_shared_ptr<ColumnDataCollection>(context, definition.types);
+	for (auto *slot : slots) {
+		auto &ref = (*slot)->Cast<LogicalCTERef>();
+		auto scan = make_uniq<LogicalColumnDataGet>(ref.table_index, ref.chunk_types,
+		                                            optionally_owned_ptr<ColumnDataCollection>(data));
+		scan->SetEstimatedCardinality(ref.EstimateCardinality(context));
+		group.scans.push_back(scan.get());
+		*slot = std::move(scan);
+	}
+	if (scope_root && can_handoff && all_visible) {
+		pending.push_back(std::move(group));
+	} else {
+		Materialize(group, {});
+	}
+	return Lift(std::move(op->children[1]), scope_root);
 }
 
 unique_ptr<ColumnDataCollection> MaterializedCTELifter::ExecutePlan(unique_ptr<LogicalOperator> plan) {

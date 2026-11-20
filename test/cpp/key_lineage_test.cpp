@@ -1,6 +1,10 @@
 #include "predicate_transfer/transfer_plan/lineage_tracker.hpp"
 #include "predicate_transfer/transfer_plan/transfer_types.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include <iostream>
 #include <random>
 #include <set>
@@ -225,7 +229,49 @@ static void ExhaustiveFiniteModels() {
 		}
 	}
 }
+static void CTEHandoff() {
+	LineageTracker tracker;
+	auto source = Key(1, {0}), ref = Key(2, {1}), base = Key(3, {2}), shared = Key(4, {0});
+	for (auto key : {source, ref, base, shared}) {
+		tracker.SeedKey(key);
+	}
+	auto predicate = [](ColumnBinding col, int n) -> unique_ptr<Expression> {
+		return BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+		               make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, col),
+		               make_uniq<BoundConstantExpression>(Value::INTEGER(n)));
+	};
+	auto exact = tracker.MakeSnapshot(source);
+	auto bloom = tracker.NewPredicate(source);
+	tracker.RegisterCTEFilter(*predicate(ref[0], 1), ref, exact);
+	tracker.RegisterCTEFilter(*predicate(ref[0], 2), ref, bloom);
+	tracker.ReceiveCTEPredicate(2, *predicate(ref[0], 2), false);
+	Check(LineageTracker::Implies(tracker.MakeConstraintSnapshot(ref), bloom), "receiver records actual acceptance");
+	Check(!LineageTracker::Implies(tracker.MakeSnapshot(ref), bloom), "runtime receiver does not become a sender");
+	Check(tracker.ReceiveCTEPredicate(3, *predicate(base[0], 1), true), "rebound producer acquires source lineage");
+	Check(!Eligible(tracker, source, base), "same domain cannot return through CTE to producer");
+	Check(!tracker.ReceiveCTEPredicate(3, *predicate(base[0], 1), true), "duplicate handoff is stable");
+	vector<unique_ptr<Expression>> arms;
+	arms.push_back(predicate(shared[0], 1));
+	arms.push_back(predicate(shared[0], 2));
+	auto either = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_OR, std::move(arms));
+	Check(tracker.ReceiveCTEPredicate(4, *either, true), "shared demand restricts producer");
+	Check(!tracker.ReceiveCTEPredicate(4, *either, true), "same disjunction reuses its domain");
+	auto result = tracker.MakeSnapshot(shared);
+	Check(!LineageTracker::Implies(result, exact) && !LineageTracker::Implies(result, bloom),
+	      "shared union implies neither consumer alone");
+	vector<unique_ptr<Expression>> terms, alternatives;
+	terms.push_back(predicate(shared[0], 1));
+	terms.push_back(predicate(shared[0], 2));
+	alternatives.push_back(BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(terms)));
+	alternatives.push_back(predicate(shared[0], 1));
+	auto absorbed = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_OR, std::move(alternatives));
+	tracker.ReceiveCTEPredicate(4, *absorbed, true);
+	Check(!Eligible(tracker, source, shared), "common exact condition survives a shared CTE");
+	Check(!LineageTracker::Implies(tracker.MakeSnapshot(shared), bloom), "branch-local condition stays local");
+}
+
 int main() {
+	CTEHandoff();
 	Algebra();
 	PaperExample(false);
 	PaperExample(true);

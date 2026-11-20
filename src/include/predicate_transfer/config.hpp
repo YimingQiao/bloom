@@ -66,30 +66,19 @@ public:
 	//! (<, >, <=, >=) with no equality key. Mixed joins that also contain an
 	//! equality condition remain eligible for Bloom on their equality graph.
 	bool skip_on_inequality_join = true;
-	//! Skip Bloom entirely when the plan contains any set operator
-	//! (UNION / UNION ALL / INTERSECT / EXCEPT). Those plans split into
-	//! independent sub-branches that don't benefit from cross-branch BF transfer.
+	//! Skip scopes with set operators unless an outer inner-join key can filter
+	//! the arms of a UNION ALL independently.
 	bool skip_on_set_operator = true;
-	//! Do not optimizer-time lift a CTE definition when it contains a filter
-	//! above an aggregation. Such CTEs are self-selective; eager execution and
-	//! Bloom materialisation of their internals rarely pay off.
-	bool skip_cte_with_filter_agg = true;
-	//! Do not optimizer-time lift any CTE definition that contains an
-	//! aggregation, even without a filter above it. Stronger than
-	//! skip_cte_with_filter_agg: large aggregate CTEs can be safe to execute
-	//! but much more expensive when eagerly materialized.
-	bool skip_cte_with_agg = true;
 	//! Execute and lift optimizer-time-safe MATERIALIZED CTE definitions.
 	//! Definitions whose physical plans may schedule tasks through DuckDB's
-	//! not-yet-installed outer query Executor remain intact for runtime. Keep
-	//! optimizer-time lifting off until its nested execution participates in the
-	//! same memory admission as the outer transfer scope.
+	//! not-yet-installed outer query Executor remain intact for runtime. Nested
+	//! execution does not share memory admission with the outer transfer scope.
 	bool enable_materialized_cte_lifting = false;
 	//! Skip Bloom when the scope's join tree is fully left-deep (every join's
 	//! right input is a base table / CTE scan). Such plans already get most of
 	//! their benefit from join-side filter pushdown; Bloom's materialization
 	//! overhead rarely pays off.
-	bool skip_left_deep_join_tree = true;
+	bool skip_left_deep_join_tree = false;
 
 	//! Bundle transitive column pairs linking the same table pair into a single
 	//! composite edge (multi-key BF) instead of emitting independent single-key

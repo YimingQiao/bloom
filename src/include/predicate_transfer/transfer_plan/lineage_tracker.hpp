@@ -3,6 +3,7 @@
 #include "duckdb/common/pair.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/planner/column_binding.hpp"
+#include "duckdb/parser/expression_map.hpp"
 #include "predicate_transfer/transfer_plan/lineage_expression.hpp"
 
 namespace duckdb {
@@ -27,6 +28,9 @@ public:
 	Snapshot MakeConstraintSnapshot(const vector<ColumnBinding> &key) const;
 	//! A Bloom acceptance predicate is distinct from its exact source domain.
 	Snapshot NewPredicate(const vector<ColumnBinding> &key);
+	//! Register the acceptance domain before a CTE filter is rebound to producer columns.
+	void RegisterCTEFilter(const Expression &expr, const vector<ColumnBinding> &bindings, const Snapshot &acceptance);
+	bool ReceiveCTEPredicate(idx_t table_id, const Expression &expr, bool update_result);
 	void ReceiveFilters(idx_t table_id, const vector<pair<vector<ColumnBinding>, Snapshot>> &filters,
 	                    bool estimated_shrink);
 	static bool Implies(const Snapshot &premise, const Snapshot &condition);
@@ -61,6 +65,9 @@ private:
 	mutable unordered_map<idx_t, TableState> tables_;
 	//! Owning keys prevent address reuse from aliasing an old memo entry.
 	mutable unordered_map<ImplicationKey, bool, ImplicationHash> implications_;
+	// Own expressions referenced by the query-local lookup.
+	vector<unique_ptr<Expression>> cte_expressions_;
+	expression_map_t<Snapshot> cte_domains_;
 	idx_t next_symbol_ = 0;
 };
 } // namespace duckdb

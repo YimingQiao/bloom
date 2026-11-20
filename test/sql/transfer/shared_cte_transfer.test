@@ -1,0 +1,197 @@
+# name: test/sql/transfer/shared_cte_transfer.test
+# description: Shared producer demand, nested CTEs, group keys and directional UNION ALL transfers
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=1;
+
+# Exercise the optional optimizer-time lifter and its producer row counts.
+statement ok
+SET bloom_cte_lifting=true;
+
+statement ok
+SET disabled_optimizers='cte_filter_pusher,common_subplan';
+
+statement ok
+CREATE TABLE products AS SELECT i::INTEGER sku, (i % 10)::INTEGER category FROM range(20000) r(i);
+
+statement ok
+CREATE TABLE orders_a AS SELECT i::INTEGER sku FROM range(10000) r(i);
+
+statement ok
+CREATE TABLE orders_b AS SELECT i::INTEGER sku FROM range(10000,20000) r(i);
+
+statement ok
+CREATE TABLE tags AS SELECT i::INTEGER category, (i IN (2,7)) keep FROM range(10) r(i);
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+# The two fact domains are disjoint. They can both receive from products on sku.
+query III
+WITH orders AS (SELECT sku FROM orders_a UNION ALL SELECT sku FROM orders_b),
+     sales AS MATERIALIZED (
+       SELECT p.category, count(*) n FROM products p JOIN orders o USING(sku) GROUP BY p.category)
+SELECT count(*), min(s.n), sum(s.n) FROM sales s JOIN tags t USING(category) WHERE t.keep;
+----
+2	2000	4000
+
+# Neither UNION branch can constrain the other branch or the products table.
+query II
+SELECT count(DISTINCT destination_table) FILTER (WHERE source_table LIKE '%.products'
+         AND (destination_table LIKE '%.orders_a' OR destination_table LIKE '%.orders_b')),
+       count(*) FILTER (WHERE (source_table LIKE '%.orders_a' OR source_table LIKE '%.orders_b')
+         AND (destination_table LIKE '%.products' OR destination_table LIKE '%.orders_a' OR destination_table LIKE '%.orders_b'))
+FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+2	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# One result, two different consumers. The local demands belong in a disjunction.
+query III
+WITH x AS MATERIALIZED (SELECT category, count(*) n FROM products GROUP BY category)
+SELECT a.category, b.category, a.n+b.n FROM x a JOIN x b ON a.n=b.n
+WHERE a.category=2 AND b.category=7;
+----
+2	7	4000
+
+query III rowsort
+SELECT source_rows, info['consumers']::INTEGER, info['restricted_inputs']::INTEGER
+FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+2	2	1
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# An unrestricted consumer must retain all ten categories.
+query II
+WITH x AS MATERIALIZED (SELECT category, count(*) n FROM products GROUP BY category)
+SELECT count(*), sum(b.n) FROM x a JOIN x b ON a.n=b.n WHERE a.category=2;
+----
+10	20000
+
+query III rowsort
+SELECT source_rows, info['consumers']::INTEGER, info['restricted_inputs']::INTEGER
+FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+10	2	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# Two levels of producers, followed by a consumer join on a non-date key.
+query II
+WITH a AS MATERIALIZED (SELECT sku,category FROM products),
+     b AS MATERIALIZED (SELECT category,count(*) n FROM a GROUP BY category)
+SELECT sum(n), sum(b.category) FROM b JOIN tags t USING(category) WHERE t.keep;
+----
+4000	9
+
+query III rowsort
+SELECT source_rows, info['consumers']::INTEGER, info['restricted_inputs']::INTEGER
+FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+2	1	1
+4000	1	1
+
+# Two independent producers in one outer graph.
+query II
+WITH a AS MATERIALIZED (SELECT sku,category FROM products),
+     b AS MATERIALIZED (SELECT sku FROM orders_b)
+SELECT count(*), sum(category) FROM a JOIN b USING(sku) JOIN tags USING(category) WHERE keep;
+----
+2000	9000
+
+# Filtering before a per-branch LIMIT would incorrectly select sku 2 from orders_a.
+query I
+WITH x AS MATERIALIZED (
+   (SELECT sku FROM orders_a ORDER BY sku LIMIT 1) UNION ALL SELECT sku FROM orders_b)
+SELECT count(*) FROM x JOIN products USING(sku) WHERE products.category=2;
+----
+1000
+
+# Demand on the aggregate value cannot be applied to the aggregate's input.
+query I
+WITH x AS MATERIALIZED (SELECT category,count(*) n FROM products GROUP BY category)
+SELECT count(*) FROM x WHERE n = 2000;
+----
+10
+
+# Different consumer columns on one producer. Preserve the disjunction at row level.
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+WITH x AS MATERIALIZED (SELECT sku,category FROM products)
+SELECT count(*) FROM x a JOIN x b ON a.sku % 10 = b.category
+WHERE a.sku=2 AND b.category=2;
+----
+2000
+
+query III
+SELECT source_rows, info['consumers']::INTEGER, info['restricted_inputs']::INTEGER
+FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+2000	2	1
+
+# Transfer an ordered pair of keys without taking the Cartesian product of their domains.
+statement ok
+CREATE TABLE stock AS
+SELECT (i % 4)::INTEGER warehouse, ((i // 4) % 4)::INTEGER aisle FROM range(16000) r(i);
+
+statement ok
+CREATE TABLE allowed AS
+SELECT i::INTEGER warehouse, j::INTEGER aisle, i=j keep FROM range(4) a(i), range(4) b(j);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+WITH x AS MATERIALIZED (SELECT warehouse,aisle,count(*) n FROM stock GROUP BY warehouse,aisle)
+SELECT sum(x.n) FROM x JOIN allowed a USING(warehouse,aisle) WHERE a.keep;
+----
+4000
+
+query I
+SELECT source_rows FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+4
+
+# A local text predicate on a group key survives a reordered producer projection.
+statement ok
+CREATE TABLE labels AS SELECT (CASE WHEN i%3=0 THEN 'green' ELSE 'blue' END) label,
+                              i::INTEGER payload FROM range(300) r(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+WITH x AS MATERIALIZED (SELECT count(*) n, label FROM labels GROUP BY label)
+SELECT sum(n) FROM x WHERE label LIKE 'gre%';
+----
+100
+
+query I
+SELECT source_rows FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+1
+
+# Apply the predicate to the projected value when the value differs from the raw column.
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+WITH x AS MATERIALIZED (SELECT upper(label) category, count(*) n FROM labels GROUP BY upper(label))
+SELECT sum(n) FROM x WHERE category='GREEN';
+----
+100
+
+query I
+SELECT source_rows FROM duckdb_logs_parsed('Bloom') WHERE event='cte_materialized';
+----
+1

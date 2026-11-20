@@ -67,7 +67,8 @@ idx_t ExcitationGraphManager::ComputeBaseTableRowIdSpan(const LogicalOperator &o
 void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 	for (auto &entry : cascade_filters_) {
 		idx_t table_id = entry.first;
-		if (state_.HasCardinality(table_id) && state_.Cardinality(table_id) == 0.0) {
+		if (!table_operator_manager.IsRuntimeCTEInput(table_id) && state_.HasCardinality(table_id) &&
+		    state_.Cardinality(table_id) == 0.0) {
 			continue;
 		}
 		auto &cascade_filters = entry.second;

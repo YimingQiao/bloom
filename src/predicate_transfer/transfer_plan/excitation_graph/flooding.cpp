@@ -1,3 +1,4 @@
+#include "predicate_transfer/materialized_cte_lifter.hpp"
 #include "predicate_transfer/transfer_plan/excitation_graph/excitation_graph_manager.hpp"
 #include "predicate_transfer/cardinality_estimation/sampling_estimator/sampling_estimator.hpp"
 #include "predicate_transfer/bloom_log.hpp"
@@ -13,6 +14,10 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/temporary_memory_manager.hpp"
+
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "predicate_transfer/filter/table_filter.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -385,6 +390,14 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 			continue;
 		}
 
+		if (table_operator_manager.IsRuntimeCTEInput(table_id)) {
+			// Sampling a CTE scan would execute it without its producer. Use
+			// DuckDB's estimate only for reporting; never activate this input.
+			init_lineage(table_id);
+			state_.AddTable(table_id, op.estimated_cardinality, op.estimated_cardinality, false);
+			continue;
+		}
+
 		// Lifted CTE (bare or FILTER+CHUNK_GET): baseline = CDC size from the
 		// leaf; pre-register so RewriteQueryPlan can take MemoryScan.
 		const LogicalOperator *leaf = &op;
@@ -459,12 +472,15 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::CollectOutgoingEdges(idx_t
 			continue;
 		}
 		auto neighbor_cardinality = state_.Cardinality(neighbor_id);
-		if (neighbor_cardinality == 0.0) {
-			continue;
-		}
 		// Skip sending filters to tables that are already small enough —
 		// filtering them further has negligible benefit but costs materialization.
-		if (neighbor_cardinality <= static_cast<double>(config.small_table_threshold)) {
+		if (table_operator_manager.IsRuntimeCTEInput(neighbor_id)) {
+			// A runtime CTE cannot forward any reduction. Avoid materializing a
+			// larger source just to probe the smaller consumer once.
+			if (neighbor_cardinality > 0 && state_.Cardinality(table_id) >= neighbor_cardinality) {
+				continue;
+			}
+		} else if (neighbor_cardinality <= static_cast<double>(config.small_table_threshold)) {
 			continue;
 		}
 
@@ -509,6 +525,93 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::CollectOutgoingEdges(idx_t
 // ExcitationGraphManager — Cardinality update
 //===--------------------------------------------------------------------===//
 
+// A reference receives filters but never acts as a source. Combine all its
+// siblings' demands before installing a restriction on a shared definition.
+void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge>> &edges) {
+	unordered_set<TableIndex> pending;
+	for (auto &edge : edges) {
+		if (!table_operator_manager.IsRuntimeCTEInput(edge->destination)) {
+			continue;
+		}
+		auto *op = table_operator_manager.GetTableOperator(edge->destination);
+		while (op && op->type == LogicalOperatorType::LOGICAL_FILTER) {
+			op = op->children[0].get();
+		}
+		if (op && op->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+			pending.insert(op->Cast<LogicalCTERef>().cte_index);
+		}
+	}
+	while (!pending.empty()) {
+		auto id = *pending.begin();
+		pending.erase(id);
+		auto *cte = table_operator_manager.GetCTE(id);
+		if (!cte) {
+			continue;
+		}
+		CTEPredicates predicates;
+		CollectCTEPredicates(*cte->children[1], id, predicates);
+		for (auto &ref : predicates) {
+			auto filters = cascade_filters_.find(ref.first.index);
+			if (filters == cascade_filters_.end()) {
+				continue;
+			}
+			auto *op = table_operator_manager.GetTableOperator(ref.first.index);
+			while (op && op->type == LogicalOperatorType::LOGICAL_FILTER) {
+				op = op->children[0].get();
+			}
+			if (!op || op->type != LogicalOperatorType::LOGICAL_CTE_REF) {
+				continue;
+			}
+			auto &types = op->Cast<LogicalCTERef>().chunk_types;
+			for (auto &filter : filters->second) {
+				vector<unique_ptr<Expression>> args;
+				for (auto binding : filter.bindings) {
+					args.push_back(make_uniq<BoundColumnRefExpression>(types[binding.column_index.GetIndex()], binding));
+				}
+				auto retained = RetainFilterForExecution(filter.filter);
+				if (args.size() == 1) {
+					auto predicate = RPTTableFilter(std::move(retained), args[0]->GetReturnType()).GetFilter();
+					ref.second.push_back(predicate->ToExpression(*args[0]));
+				} else {
+					ref.second.push_back(RPTTableFilter::MakeComposite(std::move(retained), std::move(args)));
+				}
+				state_.Lineage().RegisterCTEFilter(*ref.second.back(), filter.bindings, filter.acceptance);
+			}
+		}
+		unordered_set<idx_t> changed;
+		PushCTEPredicates(cte->children[0], predicates, config.log_transfer_steps,
+		                  [&](LogicalOperator &input, const Expression &condition, bool on_scan) {
+			auto table = TableOperatorManager::GetScalarTableIndex(input);
+			if (input.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+				state_.Lineage().ReceiveCTEPredicate(table, condition, false);
+				pending.insert(input.Cast<LogicalCTERef>().cte_index);
+				return;
+			}
+			auto *op = table_operator_manager.GetTableOperator(table);
+			// A wrapper above a bare GET is outside the SSPT scanner. Only
+			// claim a condition the source actually enforces when it sends.
+			if (op && state_.HasCardinality(table) && (on_scan || op != &input) &&
+			    state_.Lineage().ReceiveCTEPredicate(table, condition, true)) {
+				changed.insert(table);
+			}
+		});
+		for (auto table : changed) {
+			auto *op = table_operator_manager.GetTableOperator(table);
+			if (executor_.IsMaterialized(*op)) {
+				executor_.Remove(*op);
+			}
+			estimator_->Forget(*op);
+			vector<DirectFilterInfo> direct;
+			for (auto &filter : cascade_filters_[table]) {
+				direct.push_back({filter.bindings, filter.filter});
+			}
+			auto estimate = estimator_->Estimate(*op, direct);
+			state_.SetFilterTime(table, estimator_->FilterTimeMS());
+			state_.UpdateCardinality(table, estimate, config.excitation_threshold);
+		}
+	}
+}
+
 void ExcitationGraphManager::UpdateNeighborCardinalities(const vector<shared_ptr<GraphEdge>> &candidates) {
 	unordered_set<idx_t> seen_neighbors;
 	for (auto &edge : candidates) {
@@ -519,9 +622,21 @@ void ExcitationGraphManager::UpdateNeighborCardinalities(const vector<shared_ptr
 		if (!state_.HasCardinality(neighbor_id)) {
 			continue;
 		}
+		auto &dest_filters = cascade_filters_[neighbor_id];
+		vector<pair<vector<ColumnBinding>, LineageTracker::Snapshot>> received;
+		for (auto &filter : dest_filters) {
+			if (!filter.lineage_recorded) {
+				received.emplace_back(filter.bindings, filter.acceptance);
+				filter.lineage_recorded = true;
+			}
+		}
+		if (table_operator_manager.IsRuntimeCTEInput(neighbor_id)) {
+			state_.Lineage().ReceiveFilters(neighbor_id, received, false);
+			state_.AddDependency(neighbor_id, edge->source);
+			continue;
+		}
 		auto prior_card = state_.Cardinality(neighbor_id);
 
-		auto &dest_filters = cascade_filters_[neighbor_id];
 		auto *dest_op = table_operator_manager.GetTableOperator(neighbor_id);
 		if (!dest_op) {
 			continue;
@@ -541,15 +656,6 @@ void ExcitationGraphManager::UpdateNeighborCardinalities(const vector<shared_ptr
 		state_.AddDependency(neighbor_id, edge->source);
 
 		auto last_card = state_.Baseline(neighbor_id);
-		// Reuse the estimate already needed by the scheduler. Record each new
-		// constraint once, even when the estimated rowset does not shrink.
-		vector<pair<vector<ColumnBinding>, LineageTracker::Snapshot>> received;
-		for (auto &filter : dest_filters) {
-			if (!filter.lineage_recorded) {
-				received.emplace_back(filter.bindings, filter.acceptance);
-				filter.lineage_recorded = true;
-			}
-		}
 		state_.Lineage().ReceiveFilters(neighbor_id, received, current_card < prior_card);
 		bool reactivated = state_.UpdateCardinality(neighbor_id, current_card, config.excitation_threshold);
 		if (ClientConfig::GetConfig(context).enable_profiler || config.log_transfer_steps) {
@@ -574,7 +680,8 @@ void ExcitationGraphManager::PropagateZeroCardinality(idx_t table_id, const vect
 			continue;
 		}
 
-		if (!state_.HasCardinality(neighbor_id) || state_.Cardinality(neighbor_id) == 0.0) {
+		if (!state_.HasCardinality(neighbor_id) || state_.Cardinality(neighbor_id) == 0.0 ||
+		    table_operator_manager.IsRuntimeCTEInput(neighbor_id)) {
 			continue;
 		}
 
@@ -587,7 +694,65 @@ void ExcitationGraphManager::PropagateZeroCardinality(idx_t table_id, const vect
 	}
 }
 
-void ExcitationGraphManager::ExecuteTransfer() {
+void ExcitationGraphManager::ResumeCTE(MaterializedCTELifter &lifter, MaterializedCTELifter::PendingCTE &group,
+                                       idx_t round, bool log) {
+	vector<ScanTransferFilter> filters;
+	for (auto *scan : group.scans) {
+		for (auto &filter : cascade_filters_[scan->table_index.index]) {
+			filters.push_back({filter.bindings, filter.filter});
+		}
+	}
+	lifter.Materialize(group, filters);
+	for (auto *scan : group.scans) {
+		auto id = scan->table_index.index;
+		auto &vertex = *table_operator_manager.GetTableOperator(id);
+		table_operator_manager.ResumeCTEInput(id);
+		executor_.Register(vertex);
+		vector<pair<vector<ColumnBinding>, LineageTracker::Snapshot>> received;
+		auto &incoming = cascade_filters_[id];
+		for (auto &filter : incoming) {
+			executor_.AttachFilterToScanner(vertex, filter.bindings, filter.filter, filter.lineage.StableHash());
+			received.emplace_back(filter.bindings, filter.acceptance);
+			filter.lineage_recorded = true;
+		}
+		if (!received.empty()) {
+			state_.Lineage().ReceiveFilters(id, received, true);
+		}
+		auto rows = scan->collection->Count();
+		auto estimated = &vertex == scan ? rows : estimator_->Estimate(vertex);
+		state_.AddTable(id, estimated, rows, true);
+		state_.SetFilterTime(id, &vertex == scan ? 0 : estimator_->FilterTimeMS());
+		if (log) {
+			std::cerr << "[CTE-Resume] node=" << id << " rows=" << rows << " after_outer_round=" << round
+			          << " incoming=" << incoming.size() << '\n';
+		}
+	}
+}
+
+void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
+	vector<MaterializedCTELifter::PendingCTE *> waiting;
+	for (auto &group : lifter.Pending()) {
+		bool visible = true;
+		for (auto *scan : group.scans) {
+			auto id = scan->table_index.index;
+			auto *leaf = table_operator_manager.GetTableOperator(id);
+			while (leaf && leaf->type == LogicalOperatorType::LOGICAL_FILTER) {
+				leaf = leaf->children.front().get();
+			}
+			if (leaf != scan || protected_tables_.count(id)) {
+				visible = false;
+				break;
+			}
+		}
+		if (!visible) {
+			lifter.Materialize(group, {});
+			continue;
+		}
+		for (auto *scan : group.scans) {
+			table_operator_manager.SuspendCTEInput(scan->table_index.index);
+		}
+		waiting.push_back(&group);
+	}
 	result_transfer_steps.clear();
 	execution_history_.clear();
 	execution_action_count_ = 0;
@@ -691,7 +856,11 @@ void ExcitationGraphManager::ExecuteTransfer() {
 	// 3. materialize A with its received filters
 	// 4. build/apply A's outgoing filters to the destination tables B
 	// 5. re-estimate each affected B after those filters are attached
-	while (state_.HasActiveTables()) {
+	idx_t next_cte = 0;
+	while (state_.HasActiveTables() || next_cte < waiting.size()) {
+		if (!state_.HasActiveTables()) {
+			ResumeCTE(lifter, *waiting[next_cte++], excitation_round, bloom_diagnostic_log);
+		}
 		idx_t table_id = state_.PopSmallestActiveTable(config.sampling.filter_cost_rows_per_ms);
 
 		excitation_round++;
@@ -887,12 +1056,13 @@ void ExcitationGraphManager::ExecuteTransfer() {
 			}
 		}
 		auto t_est = bloom_timing ? SteadyClock::now() : SteadyClock::time_point {};
+		auto source_rows = source_scanner ? source_scanner->Count() : 0;
 		UpdateNeighborCardinalities(effective_candidates);
+		ForwardCTEFilters(effective_candidates);
 		double round_est = bloom_timing ? elapsed_ms(t_est, SteadyClock::now()) : 0;
 		est_ms += round_est;
 		if (bloom_structured_log) {
 			auto source_name = TableOperatorManager::GetTableName(*source_op);
-			auto source_rows = source_scanner ? source_scanner->Count() : 0;
 			for (auto &edge : effective_candidates) {
 				auto *destination_op = table_operator_manager.GetTableOperator(edge->destination);
 				auto destination_name =

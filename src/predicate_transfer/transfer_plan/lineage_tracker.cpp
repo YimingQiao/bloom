@@ -1,10 +1,16 @@
 #include "predicate_transfer/transfer_plan/lineage_tracker.hpp"
 #include "predicate_transfer/transfer_plan/transfer_types.hpp"
 #include "duckdb/common/assert.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include <algorithm>
 
 namespace duckdb {
 void LineageTracker::Clear() {
+	cte_domains_.clear();
+	cte_expressions_.clear();
 	tables_.clear();
 	implications_.clear();
 	next_symbol_ = 0;
@@ -109,6 +115,100 @@ size_t LineageTracker::Snapshot::StableHash() const {
 LineageTracker::Snapshot LineageTracker::NewPredicate(const vector<ColumnBinding> &key) {
 	return {LineageExpression::Relation(++next_symbol_, key.size()), key};
 }
+// Replace each distinct column with its argument position. The bound function
+// data (including filter identity), casts, AND and OR remain part of the key.
+static unique_ptr<Expression> CTEPredicateKey(const Expression &predicate, vector<ColumnBinding> &columns) {
+	auto key = predicate.Copy();
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(key, [&](auto &col, auto &part) {
+		auto it = std::find(columns.begin(), columns.end(), col.Binding());
+		auto position = idx_t(it - columns.begin());
+		if (it == columns.end()) {
+			columns.push_back(col.Binding());
+		}
+		part = make_uniq<BoundReferenceExpression>(col.GetReturnType(), storage_t(position));
+	});
+	return key;
+}
+
+void LineageTracker::RegisterCTEFilter(const Expression &expr, const vector<ColumnBinding> &bindings,
+                                      const Snapshot &acceptance) {
+	vector<ColumnBinding> columns;
+	auto key = CTEPredicateKey(expr, columns);
+	if (columns == bindings && cte_domains_.emplace(*key, acceptance).second) {
+		cte_expressions_.push_back(std::move(key));
+	}
+}
+
+static void CollectConjuncts(const Expression &expr, vector<const Expression *> &terms) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &term : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			CollectConjuncts(*term, terms);
+		}
+	} else {
+		terms.push_back(&expr);
+	}
+}
+
+bool LineageTracker::ReceiveCTEPredicate(idx_t table_id, const Expression &expr, bool update_result) {
+	if (!tables_.count(table_id)) {
+		return false;
+	}
+	bool common_changed = false;
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+		// A fact shared by every reference survives their union. If an arm
+		// consists entirely of shared facts, those facts describe the whole union.
+		vector<vector<const Expression *>> arms;
+		for (auto &arm : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			arms.emplace_back();
+			CollectConjuncts(*arm, arms.back());
+		}
+		auto &smallest = *std::min_element(arms.begin(), arms.end(),
+		                                   [](const auto &a, const auto &b) { return a.size() < b.size(); });
+		idx_t common = 0;
+		for (auto *term : smallest) {
+			if (std::all_of(arms.begin(), arms.end(), [&](const auto &arm) {
+				    return std::any_of(arm.begin(), arm.end(), [&](auto *other) { return term->Equals(*other); });
+			    })) {
+				common_changed |= ReceiveCTEPredicate(table_id, *term, update_result);
+				++common;
+			}
+		}
+		if (common == smallest.size()) {
+			return common_changed;
+		}
+	}
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		bool changed = false;
+		for (auto &term : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			changed |= ReceiveCTEPredicate(table_id, *term, update_result);
+		}
+		return changed;
+	}
+	auto &table = FindTable(table_id);
+	vector<ColumnBinding> columns;
+	auto key = CTEPredicateKey(expr, columns);
+	if (columns.empty()) {
+		return false;
+	}
+	if (!std::all_of(columns.begin(), columns.end(), [&](const ColumnBinding &col) {
+		    return std::find(table.columns.begin(), table.columns.end(), col) != table.columns.end();
+	    })) {
+		// A predicate on payload can restrict this relation, but its domain is
+		// not comparable with a predicate on the same payload in a different table.
+		key = expr.Copy();
+		columns = table.columns;
+	}
+	auto found = cte_domains_.find(*key);
+	if (found == cte_domains_.end()) {
+		// A shared demand is one disjunction. Neither arm alone constrains the producer.
+		found = cte_domains_.emplace(*key, NewPredicate(columns)).first;
+		cte_expressions_.push_back(std::move(key));
+	}
+	auto before = table.result;
+	ReceiveFilters(table_id, {{columns, found->second}}, update_result);
+	return common_changed || before != table.result;
+}
+
 void LineageTracker::ReceiveFilters(idx_t table_id, const vector<pair<vector<ColumnBinding>, Snapshot>> &filters,
                                     bool estimated_shrink) {
 	auto &table = FindTable(table_id);

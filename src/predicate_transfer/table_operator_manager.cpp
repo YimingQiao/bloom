@@ -13,6 +13,8 @@
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+
 namespace duckdb {
 
 const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientContext &context) {
@@ -63,6 +65,11 @@ const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientCont
 	return nullptr;
 }
 
+LogicalMaterializedCTE *TableOperatorManager::GetCTE(TableIndex index) const {
+	auto it = cte_definitions.find(index);
+	return it == cte_definitions.end() ? nullptr : it->second;
+}
+
 void TableOperatorManager::Build(LogicalOperator &plan) {
 	contains_join_set_.clear();
 	CollectJoins(plan);
@@ -96,7 +103,22 @@ ColumnBinding TableOperatorManager::GetRenaming(ColumnBinding binding) {
 	return binding;
 }
 
+static bool DependsOnRuntimeCTE(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		return true;
+	}
+	for (const auto &child : op.children) {
+		if (DependsOnRuntimeCTE(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 string TableOperatorManager::GetTableName(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		return "CTE_SCAN";
+	}
 	string ret;
 	auto params = op.ParamsToString();
 
@@ -159,6 +181,7 @@ idx_t TableOperatorManager::GetScalarTableIndex(const LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_CHUNK_GET:
 	case LogicalOperatorType::LOGICAL_GET:
 	case LogicalOperatorType::LOGICAL_DELIM_GET:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
 	case LogicalOperatorType::LOGICAL_PROJECTION:
 	case LogicalOperatorType::LOGICAL_UNION:
 	case LogicalOperatorType::LOGICAL_EXCEPT:
@@ -189,6 +212,9 @@ void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
 	idx_t table_idx = GetScalarTableIndex(op);
 	if (table_idx != std::numeric_limits<idx_t>::max() && table_operators.find(table_idx) == table_operators.end()) {
 		table_operators.emplace(table_idx, op);
+		if (DependsOnRuntimeCTE(op)) {
+			runtime_cte_inputs.insert(table_idx);
+		}
 	}
 }
 
@@ -240,8 +266,14 @@ bool TableOperatorManager::IsInnerEquiJoin(const LogicalOperator &op) {
 }
 
 bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
-	// CTE_REF / RECURSIVE_CTE: skip entirely. CTE_REF is a leaf reference and
-	// RECURSIVE_CTE is handled separately at the top of pass 2.
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		auto &cte = op.Cast<LogicalMaterializedCTE>();
+		cte_definitions.emplace(cte.table_index, &cte);
+		CollectJoins(*op.children[0]);
+		CollectJoins(*op.children[1]);
+		contains_join_set_.insert(&op);
+		return true;
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE || op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
 		return false;
 	}
@@ -289,7 +321,10 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 		return true;
 	}
 
-	bool subtree_has_boundary = false;
+	// A join over runtime CTE scans cannot be executed as a single table
+	// operator. Its individual consumers remain SSPT receivers even when
+	// the join uses null-safe group-key equality.
+	bool subtree_has_boundary = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && DependsOnRuntimeCTE(op);
 	if (IsInnerEquiJoin(op)) {
 		join_operators.push_back(op);
 		subtree_has_boundary = true;
@@ -350,10 +385,21 @@ static bool IsTransparentForTableOp(const LogicalOperator &op) {
 	return false;
 }
 
-void TableOperatorManager::CollectTableOperators(LogicalOperator &op) {
-	// CTE_REF is not a base table; only valid inside RECURSIVE_CTE which we
-	// also skip. Defensive return at top level.
-	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+void TableOperatorManager::CollectTableOperators(LogicalOperator &op, bool has_join_above) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		CollectTableOperators(*op.children[0]);
+		CollectTableOperators(*op.children[1], has_join_above);
+		return;
+	}
+	// Applying an outer consumer filter below a window or a row limit could
+	// change which rows survive. Keep those CTE subtrees in the runtime plan.
+	if ((op.type == LogicalOperatorType::LOGICAL_WINDOW || op.type == LogicalOperatorType::LOGICAL_LIMIT ||
+	     op.type == LogicalOperatorType::LOGICAL_TOP_N) && DependsOnRuntimeCTE(op)) {
+		// An enclosing join must not push below this boundary. A top-level
+		// boundary still permits the joins inside its input to run SSPT.
+		if (!has_join_above) {
+			CollectTableOperators(*op.children[0], false);
+		}
 		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
@@ -372,7 +418,7 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op) {
 	if (IsTransparentForTableOp(op)) {
 		RecordRenameOneLevel(op);
 		for (auto &child : op.children) {
-			CollectTableOperators(*child);
+			CollectTableOperators(*child, has_join_above || op.children.size() > 1);
 		}
 		return;
 	}
@@ -389,7 +435,7 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 	case LogicalOperatorType::LOGICAL_INTERSECT:
 		for (auto &child : op.children) {
-			CollectTableOperators(*child);
+			CollectTableOperators(*child, has_join_above || op.children.size() > 1);
 		}
 		return;
 	default:
@@ -404,7 +450,7 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op) {
 	}
 	// Subtree contains inner equi-join(s); descend.
 	for (auto &child : op.children) {
-		CollectTableOperators(*child);
+		CollectTableOperators(*child, has_join_above || op.children.size() > 1);
 	}
 }
 

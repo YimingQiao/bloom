@@ -13,6 +13,7 @@
 #include "predicate_transfer/config.hpp"
 
 namespace duckdb {
+class LogicalComparisonJoin;
 
 //===--------------------------------------------------------------------===//
 // BaseGraphManager — base class for predicate transfer strategies
@@ -30,9 +31,8 @@ public:
 	//===----------------------------------------------------------------===//
 	// Public API
 	//===----------------------------------------------------------------===//
-	//! Extract tables and join edges from the logical plan, then generate
-	//! the transfer plan via the strategy-specific ExecuteTransfer().
-	bool Build(LogicalOperator &op, const char *&skip_reason);
+	//! Extract tables and join edges from the logical plan.
+	bool Build(LogicalOperator &op, const char *&skip_reason, bool require_union_transfer);
 
 	//! Debug output.
 	virtual string TransferPlanToString() {
@@ -55,9 +55,6 @@ public:
 	vector<TransferStep> result_transfer_steps;
 
 protected:
-	//! Strategy hook: subclasses implement their own transfer execution logic.
-	virtual void ExecuteTransfer() = 0;
-
 	//! Discover transitive edges from table join key groups.
 	void DiscoverEdges();
 
@@ -68,7 +65,13 @@ private:
 	void BundleCompositeEdges();
 
 	//! Parse join operators to populate neighbor_matrix.
-	void ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators);
+	bool ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators);
+
+	void AddCTEReceiverEdges(LogicalComparisonJoin &join);
+
+	bool AddUnionEdges(LogicalOperator &source_input, LogicalOperator &source, ColumnBinding source_key,
+	                   const BoundColumnRefExpression &source_expr, LogicalOperator &union_input,
+	                   ColumnBinding union_key);
 
 	//! Emit an edge and its flipped twin into neighbor_matrix. `forward_types`
 	//! carry the per-key types for the left→right direction; the flipped twin

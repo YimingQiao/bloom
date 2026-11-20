@@ -1,6 +1,7 @@
 #include "predicate_transfer/transfer_plan/base_graph_manager.hpp"
 
 #include <algorithm>
+#include "predicate_transfer/join_graph/filter_target.hpp"
 
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -8,6 +9,9 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 
 #include <queue>
 
@@ -129,7 +133,7 @@ void BaseGraphManager::AddEdgePair(LogicalOperator &left_node, vector<ColumnBind
 // BaseGraphManager — Build
 //===--------------------------------------------------------------------===//
 
-bool BaseGraphManager::Build(LogicalOperator &plan, const char *&skip_reason) {
+bool BaseGraphManager::Build(LogicalOperator &plan, const char *&skip_reason, bool require_union_transfer) {
 	skip_reason = "no_transfer_graph";
 	// 1. Discover all table operators and join operators in the plan.
 	table_operator_manager.Build(plan);
@@ -146,14 +150,17 @@ bool BaseGraphManager::Build(LogicalOperator &plan, const char *&skip_reason) {
 	}
 
 	// 2. Translate joins into edges, then close under join-key equivalence.
-	ExtractEdgesInfo(table_operator_manager.GetAllJoinOperators());
+	auto &joins = table_operator_manager.GetAllJoinOperators();
+	bool has_union_transfer = ExtractEdgesInfo(joins);
+	if (require_union_transfer && !has_union_transfer) {
+		skip_reason = "independent_set_branches";
+		return false;
+	}
 	DiscoverEdges();
 	if (neighbor_matrix.empty()) {
 		return false;
 	}
 
-	// 3. Execute the strategy-specific transfer plan.
-	ExecuteTransfer();
 	return true;
 }
 
@@ -258,18 +265,153 @@ static LogicalType ResolveSourceKeyType(const ColumnBinding &pre_rename, const C
 	return fallback;
 }
 
+// Only a value-preserving binding can be hashed on behalf of the outer join.
+// Intermediate window inputs may supply a superset, never receive on that edge.
+static bool IsHashEndpoint(const predicate_transfer_graph::FilterTarget &target, const LogicalType &type) {
+	auto bindings = target.input.GetColumnBindings();
+	auto it = std::find(bindings.begin(), bindings.end(), target.binding);
+	if (it == bindings.end() || target.input.types.size() != bindings.size() ||
+	    target.input.types[it - bindings.begin()] != type) {
+		return false;
+	}
+	auto value = target.Value(type);
+	return value && value->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+}
+
+void BaseGraphManager::AddCTEReceiverEdges(LogicalComparisonJoin &join) {
+	if (join.join_type != JoinType::INNER) {
+		return;
+	}
+	auto vertex = [&](const predicate_transfer_graph::FilterTarget &target) -> LogicalOperator * {
+		auto *op = table_operator_manager.GetTableOperator(target.binding.table_index.index);
+		if (!op) {
+			return nullptr;
+		}
+		auto *leaf = op;
+		while (leaf->type == LogicalOperatorType::LOGICAL_FILTER) {
+			leaf = leaf->children.front().get();
+		}
+		return leaf == &target.input ? op : nullptr;
+	};
+	for (auto &cond : join.conditions) {
+		if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+		    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+		    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			continue;
+		}
+		for (idx_t side = 0; side < 2; ++side) {
+			auto &from = (side ? cond.GetRHS() : cond.GetLHS()).Cast<BoundColumnRefExpression>();
+			auto &to = (side ? cond.GetLHS() : cond.GetRHS()).Cast<BoundColumnRefExpression>();
+			auto donors = predicate_transfer_graph::FindDomainSources(*join.children[side], from.Binding());
+			// A reference exposes a superset of the consumer keys from its definition.
+			// Follow only identity-valued keys and keep every edge out of that source one-way.
+			bool crossed_cte = false;
+			while (donors.size() == 1 && !donors[0].through_union &&
+			       donors[0].input.type == LogicalOperatorType::LOGICAL_CTE_REF && IsHashEndpoint(donors[0], from.GetReturnType())) {
+				auto *cte = table_operator_manager.GetCTE(donors[0].input.Cast<LogicalCTERef>().cte_index);
+				auto slot = donors[0].binding.column_index.GetIndex();
+				if (!cte) {
+					break;
+				}
+				auto outputs = cte->children[0]->GetColumnBindings();
+				if (slot >= outputs.size()) {
+					break;
+				}
+				crossed_cte = true;
+				donors = predicate_transfer_graph::FindDomainSources(*cte->children[0], outputs[slot]);
+			}
+			if (donors.size() != 1 || donors[0].through_union ||
+			    donors[0].input.type != LogicalOperatorType::LOGICAL_GET || !IsHashEndpoint(donors[0], from.GetReturnType())) {
+				continue;
+			}
+			for (auto &ref : predicate_transfer_graph::FindCTEFilterTargets(*join.children[1 - side], to.Binding())) {
+				if ((ref.input.type != LogicalOperatorType::LOGICAL_CTE_REF &&
+				     !(crossed_cte && ref.input.type == LogicalOperatorType::LOGICAL_GET)) ||
+				    !IsHashEndpoint(ref, from.GetReturnType())) {
+					continue;
+				}
+				auto *receiver = vertex(ref);
+				auto *source = vertex(donors[0]);
+				if (!source || !receiver || source == receiver) {
+					continue;
+				}
+				auto &edges = neighbor_matrix[donors[0].binding.table_index.index][ref.binding.table_index.index];
+				bool present = std::any_of(edges.begin(), edges.end(), [&](const EdgeInfo &edge) {
+					return edge.left_bindings.size() == 1 && edge.left_bindings.front() == donors[0].binding &&
+					       edge.right_bindings.front() == ref.binding;
+				});
+				if (!present) {
+					AddEdgePair(*source, {donors[0].binding}, *receiver, {ref.binding}, {from.GetReturnType()}, true, false);
+				}
+			}
+		}
+	}
+}
+
+// A branch is a subset of the union. It can receive a filter on the union's
+// output but cannot send its own keys back as the domain of the whole union.
+bool BaseGraphManager::AddUnionEdges(LogicalOperator &source_input, LogicalOperator &source, ColumnBinding source_key,
+                                     const BoundColumnRefExpression &source_expr, LogicalOperator &union_input,
+                                     ColumnBinding union_key) {
+	auto donors = predicate_transfer_graph::FindFilterTargets(source_input, source_expr.Binding());
+	if (donors.size() != 1 || donors.front().through_union || donors.front().binding != source_key) {
+		return false;
+	}
+	const auto type = ResolveSourceKeyType(source_expr.Binding(), source_key, source, source_expr.GetReturnType());
+	bool added = false;
+	for (auto &target : predicate_transfer_graph::FindFilterTargets(union_input, union_key)) {
+		auto *vertex = table_operator_manager.GetTableOperator(target.binding.table_index.index);
+		auto *leaf = vertex;
+		while (leaf && leaf->type == LogicalOperatorType::LOGICAL_FILTER) {
+			leaf = leaf->children[0].get();
+		}
+		if (!target.through_union || leaf != &target.input) {
+			continue;
+		}
+		auto exposed = vertex->GetColumnBindings();
+		auto pos = std::find(exposed.begin(), exposed.end(), target.binding);
+		if (pos == exposed.end()) {
+			continue;
+		}
+		auto output_index = static_cast<idx_t>(pos - exposed.begin());
+		if (output_index < vertex->types.size() && vertex->types[output_index] == type) {
+			AddEdgePair(source, {source_key}, *vertex, {target.binding}, {type}, true, false);
+			added = true;
+		}
+	}
+	return added;
+}
+
 //===--------------------------------------------------------------------===//
 // BaseGraphManager — ExtractEdgesInfo
 //===--------------------------------------------------------------------===//
 
-void BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators) {
+// Filtering below a window or row limit can change the rows seen above it.
+static bool IsBelowRowBoundary(LogicalOperator &op, LogicalOperator &target, bool below = false) {
+	if (&op == &target) {
+		return below;
+	}
+	below |= op.type == LogicalOperatorType::LOGICAL_WINDOW || op.type == LogicalOperatorType::LOGICAL_LIMIT ||
+	         op.type == LogicalOperatorType::LOGICAL_TOP_N;
+	for (auto &child : op.children) {
+		if (IsBelowRowBoundary(*child, target, below)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators) {
 	// Parallel vectors of conditions for one (left_table, right_table) pair.
 	struct Conditions {
 		vector<ColumnBinding> left_bindings;
 		vector<ColumnBinding> right_bindings;
 		vector<LogicalType> types;
+		bool protect_left = false;
+		bool protect_right = false;
 	};
 
+	bool has_union_transfer = false;
 	unordered_set<EdgeKey, EdgeKey::Hash> existed_edges;
 	BindingParentMap binding_parents;
 	BindingGroupMap group_map;
@@ -308,6 +450,15 @@ void BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 			auto *left_node = table_operator_manager.GetTableOperator(left_binding.table_index.index);
 			auto *right_node = table_operator_manager.GetTableOperator(right_binding.table_index.index);
 			if (!left_node || !right_node) {
+				if (comp_join.join_type == JoinType::INNER && (left_node || right_node)) {
+					bool source_left = left_node != nullptr;
+					auto &source = source_left ? *left_node : *right_node;
+					auto &source_expr = source_left ? left_expr : right_expr;
+					auto &target_expr = source_left ? right_expr : left_expr;
+					has_union_transfer |= AddUnionEdges(*join.children[source_left ? 0 : 1], source,
+					                                    source_left ? left_binding : right_binding, source_expr,
+					                                    *join.children[source_left ? 1 : 0], target_expr.Binding());
+				}
 				continue;
 			}
 
@@ -329,7 +480,13 @@ void BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 			bucket.right_bindings.push_back(right_binding);
 			bucket.types.push_back(left_key_type);
 
-			if (!protect_left && !protect_right) {
+			if (table_operator_manager.HasRuntimeCTEInputs()) {
+				bucket.protect_left |= table_operator_manager.IsRuntimeCTEInput(right_binding.table_index.index) ||
+				                       IsBelowRowBoundary(*join.children[0], *left_node);
+				bucket.protect_right |= table_operator_manager.IsRuntimeCTEInput(left_binding.table_index.index) ||
+				                        IsBelowRowBoundary(*join.children[1], *right_node);
+			}
+			if (!protect_left && !protect_right && !bucket.protect_left && !bucket.protect_right) {
 				UnionBindings(left_binding, right_binding, left_key_type, binding_parents, group_map);
 			}
 		}
@@ -354,8 +511,12 @@ void BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 				}
 
 				AddEdgePair(*left_node, std::move(bucket.left_bindings), *right_node, std::move(bucket.right_bindings),
-				            std::move(bucket.types), protect_left, protect_right);
+				            std::move(bucket.types), protect_left || bucket.protect_left, protect_right || bucket.protect_right);
 			}
+		}
+		if (table_operator_manager.HasRuntimeCTEInputs() && !config.enable_materialized_cte_lifting &&
+		    join.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			AddCTEReceiverEdges(comp_join);
 		}
 	}
 
@@ -364,6 +525,7 @@ void BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 		ColumnBinding rep = FindBindingRoot(entry.first, binding_parents);
 		table_groups[entry.first] = group_map[rep];
 	}
+	return has_union_transfer;
 }
 
 //===--------------------------------------------------------------------===//

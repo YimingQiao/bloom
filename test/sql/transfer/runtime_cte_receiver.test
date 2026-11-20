@@ -1,0 +1,39 @@
+# name: test/sql/transfer/runtime_cte_receiver.test
+# description: Both consumers filter a shared materialized CTE independently while its producer transfers filters
+# group: [transfer]
+
+require bloom
+
+# A parallel hash-join producer stays in DuckDB and exercises the runtime CTE_SCAN path.
+statement ok
+SET threads=4;
+
+statement ok
+SET bloom_sample_mode='instant';
+
+statement ok
+CREATE TABLE fact AS SELECT i::INTEGER k FROM range(120000) t(i);
+
+statement ok
+CREATE TABLE seed AS SELECT i::INTEGER k, i%2=0 keep FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE dim AS SELECT i::INTEGER k, i//10000 tag FROM range(100000) t(i);
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+query II
+WITH x AS MATERIALIZED (SELECT f.k FROM fact f JOIN seed s ON f.k=s.k WHERE s.keep)
+SELECT (SELECT count(*) FROM x JOIN dim d ON x.k=d.k WHERE d.tag=0),
+       (SELECT count(*) FROM x JOIN dim e ON x.k=e.k WHERE e.tag=2);
+----
+5000	5000
+
+query III
+SELECT count(DISTINCT destination_table_id) FILTER (WHERE destination_table='CTE_SCAN'),
+       count(*) FILTER (WHERE source_table='CTE_SCAN'),
+       count(*) FILTER (WHERE source_table LIKE '%.seed' AND destination_table LIKE '%.fact') > 0
+FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+2	0	true

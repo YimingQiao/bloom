@@ -1,6 +1,7 @@
 #pragma once
 
 #include "predicate_transfer/transfer_plan/base_graph_manager.hpp"
+#include "predicate_transfer/materialized_cte_lifter.hpp"
 #include "predicate_transfer/cardinality_estimation/cardinality_estimator.hpp"
 #include "predicate_transfer/table_scanner/table_scanner.hpp"
 #include "predicate_transfer/transfer_plan/excitation_graph/equality_domain_tracker.hpp"
@@ -58,12 +59,10 @@ public:
 	void SetProtectedTables(unordered_set<idx_t> protected_tables) {
 		protected_tables_ = std::move(protected_tables);
 	}
+	void ExecuteTransfer(MaterializedCTELifter &lifter);
 	bool WholeQueryMemoryFallback() const {
 		return memory_stopped_ && materialized_source_count_ == 0;
 	}
-
-protected:
-	void ExecuteTransfer() override;
 
 private:
 	static idx_t SaturatingAdd(idx_t left, idx_t right);
@@ -83,6 +82,7 @@ private:
 
 	// Phase 1: flooding
 	void InitializeWorkingSet();
+	void ResumeCTE(MaterializedCTELifter &lifter, MaterializedCTELifter::PendingCTE &group, idx_t round, bool log);
 	void PruneRedundantSteps(vector<TransferStep> &steps);
 	idx_t ComputeBaseTableRows(const LogicalOperator &op) const;
 	idx_t ComputeBaseTableRowIdSpan(const LogicalOperator &op) const;
@@ -92,6 +92,7 @@ private:
 	shared_ptr<GraphEdge> MakeBloomFilterEdge(idx_t source_id, idx_t dest_id, const EdgeInfo &edge) const;
 
 	// Cardinality update
+	void ForwardCTEFilters(const vector<shared_ptr<GraphEdge>> &edges);
 	void UpdateNeighborCardinalities(const vector<shared_ptr<GraphEdge>> &candidates);
 	void PropagateZeroCardinality(idx_t table_id, const vector<shared_ptr<GraphEdge>> &candidates);
 

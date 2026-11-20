@@ -7,6 +7,8 @@
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -17,6 +19,9 @@
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/common/string_util.hpp"
 
+#include "duckdb/optimizer/empty_result_pullup.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -155,35 +160,28 @@ static const char *FindUnsupportedPlanFeature(const LogicalOperator &op, bool al
 	return nullptr;
 }
 
-static bool ContainsMaterializedCTE(const LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
-		return true;
-	}
-	for (auto &child : op.children) {
-		if (ContainsMaterializedCTE(*child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 //! Set operator at or below `op`, not descending into MATERIALIZED_CTE/RECURSIVE_CTE
 //! definitions (those are their own PT scope).
-static bool HasSetOperator(const LogicalOperator &op) {
+static bool HasSetOperator(const LogicalOperator &op, bool &contains_union_all) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_UNION:
+		if (op.Cast<LogicalSetOperation>().setop_all) {
+			contains_union_all = true;
+			break;
+		}
+		return true;
 	case LogicalOperatorType::LOGICAL_INTERSECT:
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 		return true;
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
 		// CTE definition lives in children[0]; skip it — it's a separate scope.
-		return op.children.size() > 1 && HasSetOperator(*op.children[1]);
+		return op.children.size() > 1 && HasSetOperator(*op.children[1], contains_union_all);
 	default:
 		break;
 	}
 	for (auto &child : op.children) {
-		if (HasSetOperator(*child)) {
+		if (HasSetOperator(*child, contains_union_all)) {
 			return true;
 		}
 	}
@@ -388,6 +386,67 @@ static unordered_set<idx_t> ComputeProtectedTables(const LogicalOperator &plan) 
 	return protect;
 }
 
+// DuckDB's pullup handles ordinary unary operators and joins. Carry exact
+// emptiness through the additional boundaries exposed by post-SSPT rewrites.
+static void PullUpTransferEmpties(unique_ptr<LogicalOperator> &op, unordered_set<idx_t> &empty_ctes) {
+	if (op->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		if (empty_ctes.count(op->Cast<LogicalCTERef>().cte_index.index)) {
+			op = make_uniq<LogicalEmptyResult>(std::move(op));
+		}
+		return;
+	}
+	if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		PullUpTransferEmpties(op->children[0], empty_ctes);
+		if (op->children[0]->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
+			auto id = op->Cast<LogicalMaterializedCTE>().table_index.index;
+			empty_ctes.insert(id);
+			op = std::move(op->children[1]);
+			PullUpTransferEmpties(op, empty_ctes);
+			empty_ctes.erase(id);
+			return;
+		}
+		PullUpTransferEmpties(op->children[1], empty_ctes);
+	} else {
+		for (auto &child : op->children) {
+			PullUpTransferEmpties(child, empty_ctes);
+		}
+	}
+	if (std::none_of(op->children.begin(), op->children.end(), [](const unique_ptr<LogicalOperator> &child) {
+		    return child->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT;
+	    })) {
+		return;
+	}
+	switch (op->type) {
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &agg = op->Cast<LogicalAggregate>();
+		// An empty grouping set (including scalar COUNT) produces a row.
+		if (agg.groups.empty() || std::any_of(agg.grouping_sets.begin(), agg.grouping_sets.end(),
+		                                     [](const GroupingSet &set) { return set.empty(); })) {
+			return;
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		break;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+		auto type = op->Cast<LogicalComparisonJoin>().join_type;
+		if (type == JoinType::RIGHT && op->children[1]->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
+			break;
+		}
+		if (type != JoinType::INNER && type != JoinType::SEMI && type != JoinType::LEFT) {
+			return;
+		}
+		[[fallthrough]];
+	}
+	default:
+		op = EmptyResultPullup().Optimize(std::move(op));
+		return;
+	}
+	op = make_uniq<LogicalEmptyResult>(std::move(op));
+}
+
 unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<LogicalOperator> plan) {
 	auto monitor_skips = BloomStructuredLoggingEnabled(optimizer.context) && CountJoins(*plan) > 0 &&
 	                     CountMonitorableBloomSources(*plan, config.sampling.mode == RPTSamplingMode::INSTANT) >= 2;
@@ -429,32 +488,43 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		return plan;
 	}
 
+	PushLocalCTEPredicates(*plan);
+	plan = OptimizeScope(std::move(plan), log_skip);
+	if (!plan->HasSideEffects()) {
+		unordered_set<idx_t> empty_ctes;
+		PullUpTransferEmpties(plan, empty_ctes);
+	}
+	return plan;
+}
+
+// Install the consumers' existing predicates before SSPT samples the producer.
+// Visit the use side first because a nested definition may reference an enclosing CTE.
+void PredicateTransferOptimizer::PushLocalCTEPredicates(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		PushLocalCTEPredicates(*op.children[1]);
+		CTEPredicates predicates;
+		CollectCTEPredicates(*op.children[1], op.Cast<LogicalMaterializedCTE>().table_index, predicates);
+		PushCTEPredicates(op.children[0], predicates, config.log_transfer_steps);
+		PushLocalCTEPredicates(*op.children[0]);
+		return;
+	}
+	for (auto &child : op.children) {
+		PushLocalCTEPredicates(*child);
+	}
+}
+
+unique_ptr<LogicalOperator> PredicateTransferOptimizer::OptimizeScope(unique_ptr<LogicalOperator> plan,
+                                                                     const std::function<void(const char *)> &log_skip) {
+	MaterializedCTELifter lifter(optimizer, optimizer.context, config);
 	if (config.enable_materialized_cte_lifting) {
 		// Lift optimizer-time-safe LOGICAL_MATERIALIZED_CTE nodes before
 		// building the PT graph. Unsafe definitions remain in the plan for
 		// DuckDB's runtime Executor.
-		MaterializedCTELifter lifter(optimizer, optimizer.context, config);
 		plan = lifter.Lift(std::move(plan));
-		if (ContainsMaterializedCTE(*plan)) {
-			// A retained CTE still separates definition and consumer binding
-			// scopes. Safe sibling CTEs may already have been lifted, but the
-			// remaining parent scope must stay intact.
-			log_skip("unsafe_materialized_cte_retained");
-			return plan;
-		}
-	} else if (ContainsMaterializedCTE(*plan)) {
-		// Without lifting, the CTE definition and its consumer are separate
-		// binding scopes. Do not let graph construction cross that boundary;
-		// leave the complete plan to DuckDB's normal runtime CTE executor.
-		log_skip("materialized_cte_lifting_disabled");
-		return plan;
 	}
-
-	// Skip PT for the current scope when its main body contains set operators
-	// or inequality joins. CTE definitions have already been PT'd independently
-	// by the lifter above, so we don't lose their wins.
 	const char *skip_reason = nullptr;
-	if (config.skip_on_set_operator && HasSetOperator(*plan)) {
+	bool contains_union_all = false;
+	if (config.skip_on_set_operator && HasSetOperator(*plan, contains_union_all)) {
 		skip_reason = "set_operator";
 	} else if (config.skip_on_inequality_join && HasPureInequalityJoin(*plan)) {
 		skip_reason = "pure_inequality_join";
@@ -462,6 +532,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		skip_reason = "left_deep_join_tree";
 	}
 	if (skip_reason) {
+		lifter.MaterializeRemaining();
 		log_skip(skip_reason);
 		return plan;
 	}
@@ -472,11 +543,16 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		}
 	}
 
-	if (!graph_manager->Build(*plan, skip_reason)) {
+	if (!graph_manager->Build(*plan, skip_reason, contains_union_all)) {
+		lifter.MaterializeRemaining();
 		log_skip(skip_reason);
 		return plan;
 	}
 	auto &excitation_manager = static_cast<ExcitationGraphManager &>(*graph_manager);
+	PushTransferScanPredicates(*plan, graph_manager->table_operator_manager);
+	excitation_manager.ExecuteTransfer(lifter);
+	// Admission may have stopped transfer before the producer ran.
+	lifter.MaterializeRemaining();
 	if (excitation_manager.WholeQueryMemoryFallback()) {
 		return plan;
 	}
@@ -701,6 +777,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 		// Only ops that were registered as table-operator roots have a rewrite
 		// decision; everything else (joins, top-level projections, etc.) is
 		// just a pass-through — recurse into children and return as-is.
+
 		auto table_id = TableOperatorManager::GetScalarTableIndex(*op);
 		auto *table_op = excitation_mgr.table_operator_manager.GetTableOperator(table_id);
 		if (table_op != op.get()) {
@@ -777,10 +854,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 	if (!binding_replacer.replacement_bindings.empty()) {
 		binding_replacer.VisitOperator(*plan);
 	}
-	// Keep empty children in place. Re-running EmptyResultPullup here can
-	// remove an ANTI join's output projection without remapping its parent's
-	// positional projection map. Physical planning handles empty inputs while
-	// preserving the output layout of every existing operator.
+	// The caller pulls empty results up after binding replacement is complete.
 	excitation_mgr.ClearMaterializedScanners();
 	excitation_mgr.FinalizeMemoryReservationForExecution();
 	return plan;

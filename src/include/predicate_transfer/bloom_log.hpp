@@ -27,6 +27,9 @@ void LogBloomStarted(ClientContext &context, const char *sampling_mode, const ch
 void LogBloomMemoryStopped(ClientContext &context, const char *phase, bool whole_query_fallback, idx_t requested_bytes,
                            idx_t retained_bytes, idx_t budget_bytes, idx_t completed_sources);
 
+void LogBloomCTEMaterialized(ClientContext &context, idx_t producer, idx_t rows, idx_t consumers,
+                             idx_t restricted_inputs);
+
 void LogBloomTransfer(ClientContext &context, idx_t round, idx_t step_id, idx_t source_table_id,
                       const string &source_table, idx_t destination_table_id, const string &destination_table,
                       idx_t source_rows, idx_t destination_rows_before, idx_t destination_rows_after, idx_t key_count,

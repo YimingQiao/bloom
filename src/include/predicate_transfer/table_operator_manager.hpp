@@ -10,6 +10,8 @@ namespace duckdb {
 //! which is not registered while Bloom runs during optimization.
 const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientContext &context);
 
+class LogicalMaterializedCTE;
+
 class TableOperatorManager {
 public:
 	explicit TableOperatorManager(ClientContext &context) : context(context) {
@@ -19,6 +21,10 @@ public:
 
 public:
 	void Build(LogicalOperator &plan);
+	LogicalMaterializedCTE *GetCTE(TableIndex index) const;
+	bool HasRuntimeCTEInputs() const {
+		return !runtime_cte_inputs.empty();
+	}
 	const unordered_map<idx_t, reference<LogicalOperator>> &GetAllTableOperators() const {
 		return table_operators;
 	}
@@ -39,6 +45,20 @@ public:
 		join_operators.clear();
 		table_dfs_order.clear();
 		contains_join_set_.clear();
+		runtime_cte_inputs.clear();
+		cte_definitions.clear();
+	}
+
+	bool IsRuntimeCTEInput(idx_t table_id) const {
+		return runtime_cte_inputs.count(table_id) != 0;
+	}
+
+	//! A deferred materialized CTE uses the same table id before and after its producer runs.
+	void SuspendCTEInput(idx_t id) {
+		runtime_cte_inputs.insert(id);
+	}
+	void ResumeCTEInput(idx_t id) {
+		runtime_cte_inputs.erase(id);
 	}
 
 	static idx_t GetScalarTableIndex(const LogicalOperator &op);
@@ -59,7 +79,7 @@ private:
 	//!     upstream join conditions can resolve to the admitted subtree's
 	//!     table_index.
 	bool CollectJoins(LogicalOperator &op);
-	void CollectTableOperators(LogicalOperator &op);
+	void CollectTableOperators(LogicalOperator &op, bool has_join_above = false);
 	void RecordRenameOneLevel(LogicalOperator &op);
 
 	static bool IsInnerEquiJoin(const LogicalOperator &op);
@@ -80,5 +100,7 @@ private:
 	//! Populated by CollectJoins (pass 1), consumed by CollectTableOperators
 	//! (pass 2). Cleared on ClearTableOperators.
 	unordered_set<const LogicalOperator *> contains_join_set_;
+	unordered_set<idx_t> runtime_cte_inputs;
+	unordered_map<TableIndex, LogicalMaterializedCTE *> cte_definitions;
 };
 } // namespace duckdb

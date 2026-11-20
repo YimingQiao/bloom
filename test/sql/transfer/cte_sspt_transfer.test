@@ -1,0 +1,124 @@
+# name: test/sql/transfer/cte_sspt_transfer.test
+# description: SSPT edges to CTE scans preserve window ranks, shared consumers and outer rows.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE fact AS SELECT i::INTEGER k, (i//2048)::INTEGER part FROM range(12000) r(i);
+
+statement ok
+CREATE TABLE dim AS SELECT (i%10000)::INTEGER k, (i%3)::INTEGER v FROM range(30000) r(i);
+
+statement ok
+CREATE TABLE small AS SELECT i::INTEGER k FROM range(1000) r(i);
+
+statement ok
+SET threads=4;
+
+statement ok
+SET bloom_sample_mode='instant';
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+# The final inner join has no matches.
+query I
+WITH x AS MATERIALIZED (SELECT k,count(*) n FROM small GROUP BY k),
+     f AS (SELECT k,row_number() OVER (ORDER BY k) rn FROM fact WHERE part=3)
+SELECT sum(rn*n) FROM f JOIN x USING(k);
+----
+NULL
+
+# The nonmatching rows still determine the ranks of the matching rows.
+query III
+WITH x AS MATERIALIZED (SELECT k,sum(v) s FROM dim WHERE k%3=0 GROUP BY k),
+     y AS MATERIALIZED (SELECT k,s FROM x),
+     f AS (SELECT k,row_number() OVER (ORDER BY k) rn FROM fact WHERE part=3)
+SELECT sum(s),sum(rn),count(*) FROM f JOIN y USING(k);
+----
+2049	699392	683
+
+# Only one of the two consumers needs the narrow range.
+query III
+WITH x AS MATERIALIZED (SELECT k,sum(v) s FROM dim GROUP BY k),
+     f AS (SELECT k,row_number() OVER (ORDER BY k) rn FROM fact WHERE part=3)
+SELECT (SELECT sum(s) FROM x),sum(s),max(rn) FROM f JOIN x USING(k);
+----
+30000	6144	2048
+
+# The filtered range of the source is disjoint, but its rows survive the left join.
+query II
+WITH x AS MATERIALIZED (SELECT k,sum(v) s FROM dim WHERE k<1000 GROUP BY k),
+     f AS (SELECT k,row_number() OVER (ORDER BY k) rn FROM fact WHERE part=3)
+SELECT count(*),count(s) FROM f LEFT JOIN x USING(k);
+----
+2048	0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SET disabled_optimizers='join_order,build_side_probe_side';
+
+query III
+WITH x AS MATERIALIZED (SELECT k,v FROM dim),
+     f AS (SELECT k,row_number() OVER (ORDER BY k) rn FROM fact WHERE part=3),
+     l AS (SELECT k,sum(v) s FROM x GROUP BY k),
+     r AS (SELECT k,count(*) n FROM x GROUP BY k)
+SELECT sum(l.s),sum(r.n),sum(f.rn) FROM f JOIN (l JOIN r ON l.k IS NOT DISTINCT FROM r.k) ON f.k=l.k;
+----
+6144	6144	2098176
+
+query II
+SELECT count(DISTINCT destination_table_id) FILTER (WHERE source_table LIKE '%.fact' AND destination_table='CTE_SCAN'),
+       count(*) FILTER (WHERE source_table='CTE_SCAN')
+FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+2	0
+
+# The correlated columns make the predicate empty only when it is evaluated.
+statement ok
+CREATE TABLE same_keys AS SELECT i::INTEGER k,i::INTEGER copy_k FROM range(4096) r(i);
+
+statement ok
+CREATE VIEW empty_keys AS
+SELECT f.k FROM same_keys f JOIN dim d ON f.k=d.k WHERE f.k%17=0 AND f.copy_k%17=1;
+
+# Both references see the empty producer. Their scalar aggregates still emit one row.
+query II
+WITH x AS MATERIALIZED (SELECT k FROM empty_keys GROUP BY k)
+SELECT (SELECT count(*) FROM x),(SELECT count(*) FROM x);
+----
+0	0
+
+# An empty grouping set survives even when the input and all nonempty groups vanish.
+query II
+SELECT k,count(*) FROM empty_keys GROUP BY GROUPING SETS ((k),());
+----
+NULL	0
+
+# A left join preserves its nonempty input.
+query II
+WITH x AS MATERIALIZED (SELECT k FROM empty_keys GROUP BY k)
+SELECT count(*),count(x.k) FROM small LEFT JOIN x USING(k);
+----
+1000	0
+
+# The sender is inside one materialized definition. Its key is a superset
+# after the window; the other definition is filtered through its reference.
+statement ok
+CALL truncate_duckdb_logs();
+
+query III
+WITH posts AS MATERIALIZED (SELECT k,row_number() OVER (ORDER BY k) rn FROM fact WHERE part=3),
+     stats AS MATERIALIZED (SELECT k,v FROM dim)
+SELECT count(*),sum(posts.rn),sum(stats.v) FROM posts JOIN stats USING(k);
+----
+6144	6294528	6144
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.fact' AND destination_table='CTE_SCAN';
+----
+true

@@ -30,6 +30,8 @@ set(EXTENSION_SOURCES
     src/predicate_transfer/filter/bitmap_filter.cpp
     src/predicate_transfer/filter/bloom_filter.cpp
     src/predicate_transfer/filter/table_filter.cpp
+    src/predicate_transfer/cte_filter_pushdown.cpp
+    src/predicate_transfer/join_graph/filter_target.cpp
     src/predicate_transfer/materialized_cte_lifter.cpp
     src/predicate_transfer/predicate_transfer_optimizer.cpp
     src/predicate_transfer/bloom_log.cpp
