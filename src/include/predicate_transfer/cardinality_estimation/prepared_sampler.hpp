@@ -8,6 +8,10 @@ namespace duckdb {
 
 class ClientContext;
 class LogicalOperator;
+class LogicalGet;
+
+//! A previously prepared reservoir can stay on disk until a filter needs it.
+bool HasPreparedSample(ClientContext &context, const RPTSamplingConfig &config, const LogicalGet &scan);
 
 //! Return a query-independent, full-width prepared sample for one table scan.
 //! The module owns memory/disk reuse and builds a reservoir only on a cache miss.

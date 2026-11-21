@@ -5,6 +5,8 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "predicate_transfer/bloom_log.hpp"
+#include "predicate_transfer/cardinality_estimation/prepared_sampler.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -718,6 +720,15 @@ idx_t SamplingCardinalityEstimator::Estimate(const LogicalOperator &op) {
 		return SampleCDC(op);
 	}
 	auto &sample = samples_.GetEntry(op);
+	// Populate a missing prepared cache as usual. An unfiltered base scan can
+	// defer loading an existing reservoir until its first incoming filter.
+	if (op.type == LogicalOperatorType::LOGICAL_GET && config_.mode == RPTSamplingMode::PREPARED) {
+		auto &scan = op.Cast<LogicalGet>();
+		if (!scan.table_filters.HasFilters() && !scan.table_filters.HasMultiColumnFilters() &&
+		    HasPreparedSample(context_, config_, scan)) {
+			return sample.total_rows;
+		}
+	}
 	if (config_.mode == RPTSamplingMode::INSTANT) {
 		auto exact_cardinality = samples_.TryGetExactLocalCardinality(sample, op);
 		if (exact_cardinality.IsValid()) {

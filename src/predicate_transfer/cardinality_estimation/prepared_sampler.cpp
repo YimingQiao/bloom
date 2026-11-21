@@ -207,6 +207,19 @@ static void LogPreparedSample(ClientContext &context, const RPTSamplingConfig &c
 
 } // namespace
 
+bool HasPreparedSample(ClientContext &context, const RPTSamplingConfig &config, const LogicalGet &scan) {
+	auto table = scan.GetTable();
+	if (!table) {
+		return false;
+	}
+	auto key = SampleCacheKey(*table, config);
+	if (GetFromMemoryCache(context, config, key)) {
+		return true;
+	}
+	auto path = SampleCachePath(context, *table, config, key);
+	return !path.empty() && FileSystem::GetFileSystem(context).FileExists(path);
+}
+
 shared_ptr<ColumnDataCollection> GetOrCreatePreparedSample(ClientContext &context, const RPTSamplingConfig &config,
                                                            unique_ptr<LogicalOperator> scan, idx_t total_rows,
                                                            uint64_t table_seed) {
