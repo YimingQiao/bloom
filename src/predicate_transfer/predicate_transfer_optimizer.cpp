@@ -603,9 +603,36 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 	return plan;
 }
 
+// A boolean marker on the nullable input of an outer join can be tested once
+// per input row, before the blockwise join pairs it with the preserved rows.
+static void PushOptionalJoinCondition(LogicalAnyJoin &join) {
+	if ((join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) ||
+	    join.condition->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return;
+	}
+	auto &key = join.condition->Cast<BoundColumnRefExpression>();
+	if (key.Depth() != 0 || key.GetReturnType() != LogicalType::BOOLEAN) {
+		return;
+	}
+	auto &optional = join.children[join.join_type == JoinType::LEFT ? 1 : 0];
+	auto bindings = optional->GetColumnBindings();
+	if (std::find(bindings.begin(), bindings.end(), key.Binding()) == bindings.end()) {
+		return;
+	}
+	auto filter = make_uniq<LogicalFilter>(std::move(join.condition));
+	filter->children.push_back(std::move(optional));
+	filter->ResolveOperatorTypes();
+	optional = std::move(filter);
+	join.condition = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
 // Install the consumers' existing predicates before SSPT samples the producer.
 // Visit the use side first because a nested definition may reference an enclosing CTE.
 void PredicateTransferOptimizer::PushLocalCTEPredicates(LogicalOperator &op, CTEPredicates &forwarded) {
+	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN &&
+	    !optimizer.OptimizerDisabled(OptimizerType::FILTER_PUSHDOWN)) {
+		PushOptionalJoinCondition(op.Cast<LogicalAnyJoin>());
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 		PushLocalCTEPredicates(*op.children[1], forwarded);
 		CTEPredicates predicates;
