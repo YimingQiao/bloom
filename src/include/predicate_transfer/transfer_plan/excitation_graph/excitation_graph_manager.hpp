@@ -57,6 +57,8 @@ public:
 	shared_ptr<RPTFilter> RetainFilterForExecution(shared_ptr<RPTFilter> filter);
 	void FinalizeMemoryReservationForExecution();
 
+	void IdentifyTopNScans(LogicalOperator &plan);
+
 	//! Tables to skip entirely (e.g. below TOP_N/LIMIT). Call before ExecuteTransfer().
 	void SetProtectedTables(unordered_set<idx_t> protected_tables) {
 		protected_tables_ = std::move(protected_tables);
@@ -116,6 +118,7 @@ private:
 
 	ExcitationWorkingSet state_;
 	EqualityDomainTracker equality_domains_;
+	unordered_set<idx_t> topn_receivers_;
 	unordered_set<idx_t> protected_tables_; // survives Reset (external config)
 
 	unique_ptr<RPTCardinalityEstimator> estimator_;

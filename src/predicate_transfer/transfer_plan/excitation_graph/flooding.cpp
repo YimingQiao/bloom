@@ -1,3 +1,10 @@
+#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
+#include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "predicate_transfer/join_graph/filter_target.hpp"
 #include "predicate_transfer/materialized_cte_lifter.hpp"
 #include "predicate_transfer/transfer_plan/excitation_graph/excitation_graph_manager.hpp"
 #include "predicate_transfer/cardinality_estimation/sampling_estimator/sampling_estimator.hpp"
@@ -372,6 +379,95 @@ idx_t ExcitationGraphManager::ComputeBaseTableRows(const LogicalOperator &op) co
 		}
 	}
 	return base_rows;
+}
+
+// DuckDB can push a TopN boundary through the probe pipeline. For a simple
+// inner equijoin it may put the ranked relation on the build side instead:
+// avoid eagerly collecting that relation just to produce a transfer filter.
+static LogicalOperator &BelowProjectionsAndFilters(LogicalOperator &op) {
+	auto *node = &op;
+	while (node->type == LogicalOperatorType::LOGICAL_PROJECTION || node->type == LogicalOperatorType::LOGICAL_FILTER) {
+		node = node->children[0].get();
+	}
+	return *node;
+}
+
+static void FindRankedScans(LogicalTopN &top, unordered_set<const LogicalOperator *> &scans) {
+	auto &input = *top.children[0];
+	auto &first_key = *top.orders.front().expression;
+	if (top.dynamic_filter && first_key.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+		JoinFilterPushdownColumn key;
+		key.probe_column_index = first_key.Cast<BoundColumnRefExpression>().Binding();
+		vector<PushdownFilterTarget> targets;
+		JoinFilterPushdownOptimizer::GetPushdownFilterTargets(input, {key}, targets);
+		for (auto &target : targets) {
+			scans.insert(&target.get);
+		}
+		return;
+	}
+
+	auto &node = BelowProjectionsAndFilters(input);
+	if (node.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &join = node.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::INNER || join.conditions.empty() ||
+	    !std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &cond) {
+		    return cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL;
+	    }) || BelowProjectionsAndFilters(*join.children[0]).type != LogicalOperatorType::LOGICAL_GET ||
+	    BelowProjectionsAndFilters(*join.children[1]).type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	LogicalGet *ranked = nullptr;
+	for (auto &order : top.orders) {
+		if (order.expression->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto binding = order.expression->Cast<BoundColumnRefExpression>().Binding();
+		auto targets = predicate_transfer_graph::FindFilterTargets(input, binding);
+		if (targets.size() != 1 || targets[0].input.type != LogicalOperatorType::LOGICAL_GET ||
+		    (ranked && ranked != &targets[0].input)) {
+			return;
+		}
+		ranked = &targets[0].input.Cast<LogicalGet>();
+	}
+	auto table = ranked->GetTable();
+	if (table && table->IsDuckTable()) {
+		auto &storage = table->GetStorage();
+		auto group = storage.GetRowGroupSize();
+		if (storage.GetTotalRows() > group && top.offset < group && top.limit <= group - top.offset) {
+			scans.insert(ranked);
+		}
+	}
+}
+
+void ExcitationGraphManager::IdentifyTopNScans(LogicalOperator &plan) {
+	topn_receivers_.clear();
+	if (!config.protect_topn_scan) {
+		return;
+	}
+	unordered_set<const LogicalOperator *> scans;
+	std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+		if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+			FindRankedScans(op.Cast<LogicalTopN>(), scans);
+		}
+		for (auto &child : op.children) {
+			visit(*child);
+		}
+	};
+	visit(plan);
+	if (scans.empty()) {
+		return;
+	}
+	std::function<bool(LogicalOperator &)> contains_scan = [&](LogicalOperator &op) {
+		return scans.count(&op) || std::any_of(op.children.begin(), op.children.end(),
+		                                       [&](const auto &child) { return contains_scan(*child); });
+	};
+	for (auto &entry : table_operator_manager.GetAllTableOperators()) {
+		if (contains_scan(entry.second.get())) {
+			topn_receivers_.insert(entry.first);
+		}
+	}
 }
 
 void ExcitationGraphManager::InitializeWorkingSet() {
@@ -905,6 +1001,12 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 			          << "  remaining_active=" << state_.ActiveTableCount() << '\n';
 		}
 
+		if (topn_receivers_.count(table_id)) {
+			if (bloom_diagnostic_log) {
+				execution_history << ":topn_scan;";
+			}
+			continue;
+		}
 		auto informative_candidates = CollectOutgoingEdges(table_id);
 		if (informative_candidates.empty()) {
 			if (bloom_diagnostic_log) {

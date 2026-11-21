@@ -1,0 +1,57 @@
+# name: test/sql/transfer/topn_scan_protection.test
+# description: Protect a ranked scan from materialization while accepting incoming transfer filters
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE ranked_facts AS SELECT i::INTEGER id, (i % 4000)::INTEGER k, i % 2 AS kind FROM range(250000) t(i);
+
+statement ok
+CREATE TABLE rank_lookup AS SELECT i::INTEGER k, i % 4 AS kind FROM range(4000) t(i);
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_protected_topn_scan.json';
+
+query I
+SELECT f.id FROM ranked_facts f JOIN rank_lookup d USING(k) WHERE f.kind=1 AND d.kind=1 ORDER BY f.id DESC LIMIT 2;
+----
+249997
+249993
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT contains(content, 'optional: Dynamic Filter (id)') FROM read_text('{TEST_DIR}/bloom_protected_topn_scan.json');
+----
+true
+
+query II
+SELECT count_if(source_table LIKE '%.ranked_facts'), count_if(destination_table LIKE '%.ranked_facts') > 0
+FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+0	true
+
+statement ok
+SET bloom_protect_topn_scan=false;
+
+query I
+SELECT f.id FROM ranked_facts f JOIN rank_lookup d USING(k) WHERE f.kind=1 AND d.kind=1 ORDER BY f.id DESC LIMIT 2;
+----
+249997
+249993
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom') WHERE event='transfer' AND source_table LIKE '%.ranked_facts';
+----
+true

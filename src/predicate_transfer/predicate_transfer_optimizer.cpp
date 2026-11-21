@@ -511,6 +511,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::OptimizeScope(unique_ptr
 	}
 	auto &excitation_manager = static_cast<ExcitationGraphManager &>(*graph_manager);
 	PushTransferScanPredicates(*plan, graph_manager->table_operator_manager);
+	excitation_manager.IdentifyTopNScans(*plan);
 	excitation_manager.ExecuteTransfer(lifter);
 	// Admission may have stopped transfer before the producer ran.
 	lifter.MaterializeRemaining();

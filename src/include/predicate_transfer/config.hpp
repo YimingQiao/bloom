@@ -62,6 +62,7 @@ public:
 	//! Protect the left-leaf table below TOP_N / LIMIT / MARK-join from excitation.
 	//! These tables benefit from early termination; Bloom materialisation would defeat it.
 	bool enable_table_protection = false;
+	bool protect_topn_scan = true;
 	//! Skip scopes with set operators unless an outer inner-join key can filter
 	//! the arms of a UNION ALL independently.
 	bool skip_on_set_operator = true;
