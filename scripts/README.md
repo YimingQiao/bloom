@@ -15,7 +15,8 @@ belongs under the dated directory in `experiments/`.
   least 10%, and fails on a commit-to-commit workload geomean increase of at
   least 10% or 50ms.
 - `run_benchmark.py`: lower-level workload runner used by the suite and
-  research experiments. Existing databases that are not writable are attached
+  research experiments. Formal comparisons use a DuckDB memory limit of 64 GB
+  for every engine. Existing databases that are not writable are attached
   read-only to a transient runner database; they are never silently regenerated.
   The wrapper also returns a failure when DuckDB's benchmark runner records an
   `ERROR`, even if the native runner itself exits successfully. Pass

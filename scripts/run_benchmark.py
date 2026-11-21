@@ -248,7 +248,7 @@ def write_benchmark_root(
             "",
         ]
         lines += [f"require {r}" for r in requires]
-        init_queries = []
+        init_queries = ["SET memory_limit = '64GB';"]
         if database_is_read_only:
             # The native benchmark runner opens `cache` databases read-write.
             # Use an in-memory connection with a read-only attachment when the
@@ -273,8 +273,7 @@ def write_benchmark_root(
             # that condition becomes a visible benchmark ERROR below.
         if spec.get("init_sql"):
             init_queries.append(spec["init_sql"])
-        if init_queries:
-            lines += ["", "init", *init_queries]
+        lines += ["", "init", *init_queries]
         lines += ["", f"run {query_file}"]
         answer = spec["answers"] / f"{query_id}.csv" if spec["answers"] else None
         if answer and answer.is_file():
