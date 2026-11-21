@@ -1,0 +1,65 @@
+# name: test/sql/transfer/relative_small_table_activation.test
+# description: Seed unfiltered small scans relative to the other scans in this query.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE small_keys AS SELECT (CASE WHEN i=999 THEN 1999 ELSE 2*i END)::INTEGER AS k FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE many_keys AS SELECT (i%2000)::INTEGER AS k FROM range(20000) t(i);
+
+statement ok
+CREATE TABLE peer_keys AS SELECT (CASE WHEN i=999 THEN 1999 ELSE 2*i END)::INTEGER AS k FROM range(1000) t(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+query I
+SELECT current_setting('bloom_activate_small_tables');
+----
+true
+
+query I
+SELECT count(*) FROM small_keys JOIN many_keys USING(k);
+----
+10000
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.small_keys' AND destination_table LIKE '%.many_keys';
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM small_keys JOIN peer_keys USING(k);
+----
+1000
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+0
+
+statement ok
+SET bloom_activate_small_tables=false;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM small_keys JOIN many_keys USING(k);
+----
+10000
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+0

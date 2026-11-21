@@ -270,6 +270,9 @@ void BloomOptimizerExtension::Optimize(OptimizerExtensionInput &input, unique_pt
 	if (input.context.TryGetCurrentSetting("bloom_log_transfer_steps", setting)) {
 		config.log_transfer_steps = setting.GetValue<bool>();
 	}
+	if (input.context.TryGetCurrentSetting("bloom_activate_small_tables", setting)) {
+		config.activate_small_tables = setting.GetValue<bool>();
+	}
 	if (input.context.TryGetCurrentSetting("bloom_excitation_threshold", setting)) {
 		ValidateUnitInterval(setting, "bloom_excitation_threshold");
 		config.excitation_threshold = setting.GetValue<double>();
@@ -365,6 +368,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("bloom_log_transfer_steps", "Log the transfer plan to stderr for debugging",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_LOG_TRANSFER_STEPS", false)));
+	config.AddExtensionOption("bloom_activate_small_tables",
+	                          "Initially activate connected base scans up to half the geometric mean base scan size",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption(
 	    "bloom_excitation_threshold", "Re-excite below this fraction of the preceding cardinality", LogicalType::DOUBLE,
 	    Value::DOUBLE(EnvDoubleDefault("BLOOM_EXCITATION_THRESHOLD", 1.0)), ValidateExcitationThreshold);

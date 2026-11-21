@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -480,6 +481,26 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 	}
 
 	const auto &all_tables = table_operator_manager.GetAllTableOperators();
+	double small_table_cutoff = 0;
+	if (config.activate_small_tables) {
+		// Count scan occurrences in this graph. An alias is a separate input;
+		// a CTE reference does not add another copy of its producer's rows.
+		double log_sum = 0;
+		idx_t scan_count = 0;
+		for (auto &entry : all_tables) {
+			auto &scan = entry.second.get();
+			if (scan.type == LogicalOperatorType::LOGICAL_GET) {
+				auto rows = ComputeBaseTableRows(scan);
+				if (rows > 0) {
+					log_sum += std::log(static_cast<double>(rows));
+					scan_count++;
+				}
+			}
+		}
+		if (scan_count > 1) {
+			small_table_cutoff = std::exp(log_sum / scan_count) / 2;
+		}
+	}
 
 	// Register the union of join-key attributes for each table expression.
 	auto init_lineage = [this](idx_t table_id) {
@@ -533,8 +554,9 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 
 		double true_card = static_cast<double>(estimator_->Estimate(op));
 		double base_rows = static_cast<double>(ComputeBaseTableRows(op));
-		// Only excite if local filters reduce cardinality enough.
-		bool will_be_active = true_card < base_rows * config.excitation_threshold;
+		bool small_source = op.type == LogicalOperatorType::LOGICAL_GET && base_rows > 0 &&
+		                    base_rows <= small_table_cutoff && neighbor_matrix.count(table_id);
+		bool will_be_active = small_source || true_card < base_rows * config.excitation_threshold;
 		init_lineage(table_id);
 		state_.AddTable(table_id, true_card, base_rows, will_be_active);
 		state_.SetFilterTime(table_id, estimator_->FilterTimeMS());

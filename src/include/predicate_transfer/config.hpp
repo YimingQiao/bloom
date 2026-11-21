@@ -98,6 +98,7 @@ public:
 	bool log_transfer_steps = false;
 	//! Excitation threshold: re-excite if cardinality drops below this ratio of baseline
 	double excitation_threshold = 1.0;
+	bool activate_small_tables = true;
 	//! How a re-excited source decides whether it carries new information.
 	RPTExcitationMode excitation_mode = RPTExcitationMode::TABLE_SIZE;
 	//! Tables with cardinality at or below this threshold are "small" and will
