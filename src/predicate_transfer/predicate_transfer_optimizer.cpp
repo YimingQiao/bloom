@@ -1,3 +1,4 @@
+#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "predicate_transfer/predicate_transfer_optimizer.hpp"
 #include "predicate_transfer/materialized_cte_lifter.hpp"
@@ -552,11 +553,16 @@ string PredicateTransferOptimizer::GetDebugInfo() const {
 // Build a LogicalColumnDataGet that replaces a materialized subtree.
 // Strips the rowid column and produces columns matching `wanted_bindings`.
 //===--------------------------------------------------------------------===//
+unique_ptr<LogicalOperator> MakeRuntimeMemoryGet(TableIndex index, const vector<LogicalType> &types,
+                                                vector<idx_t> positions, shared_ptr<ColumnDataCollection> rows,
+                                                shared_ptr<DynamicTableFilterSet> filters);
+
 static unique_ptr<LogicalOperator> BuildMemoryScan(ExcitationGraphManager &manager, TableScanner &scanner,
                                                    bool owns_materialized_data,
                                                    const vector<ColumnBinding> &wanted_bindings,
                                                    const vector<LogicalType> &wanted_types, TableIndex table_index,
-                                                   TableIndex input_table_index) {
+                                                   TableIndex input_table_index, LogicalGet *source,
+                                                   const vector<JoinFilterPushdownColumn *> &targets) {
 	// A MemoryScan replaces the subtree with a flat ColumnDataGet exposing
 	// exactly wanted_bindings/wanted_types. If the source op reports a
 	// different number of bindings than types (seen when an upstream pass left
@@ -593,6 +599,28 @@ static unique_ptr<LogicalOperator> BuildMemoryScan(ExcitationGraphManager &manag
 	auto *scanner_data = scanner.GetData();
 	if (!scanner_data) {
 		return nullptr;
+	}
+	if (source && source->dynamic_filters && !targets.empty()) {
+		vector<idx_t> remap;
+		for (auto target : targets) {
+			auto it = std::find(wanted_bindings.begin(), wanted_bindings.end(), target->probe_column_index);
+			if (it == wanted_bindings.end()) {
+				return nullptr;
+			}
+			idx_t idx = it - wanted_bindings.begin();
+			if (wanted_types[idx] != target->storage_type ||
+			    scanner_data->Types()[col_positions[idx]] != wanted_types[idx]) {
+				return nullptr;
+			}
+			remap.push_back(idx);
+		}
+		auto rows = manager.RetainMaterializedDataForExecution(scanner.TakeData(), owns_materialized_data);
+		auto get = MakeRuntimeMemoryGet(table_index, wanted_types, std::move(col_positions), std::move(rows),
+		                                source->dynamic_filters);
+		for (idx_t i = 0; i < targets.size(); ++i) {
+			targets[i]->probe_column_index = ColumnBinding(table_index, ProjectionIndex(remap[i]));
+		}
+		return get;
 	}
 	bool needs_projection = col_positions.size() != scanner_data->Types().size();
 	for (idx_t i = 0; !needs_projection && i < col_positions.size(); i++) {
@@ -795,6 +823,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 	auto enable_profiler = ClientConfig::GetConfig(optimizer.context).enable_profiler || config.log_transfer_steps;
 	ColumnBindingReplacer binding_replacer;
 
+	unordered_map<DynamicTableFilterSet *, vector<JoinFilterPushdownColumn *>> native_probes;
 	std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>)> inject =
 	    [&](unique_ptr<LogicalOperator> op) -> unique_ptr<LogicalOperator> {
 		// Only ops that were registered as table-operator roots have a rewrite
@@ -804,10 +833,18 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 		auto table_id = TableOperatorManager::GetScalarTableIndex(*op);
 		auto *table_op = excitation_mgr.table_operator_manager.GetTableOperator(table_id);
 		if (table_op != op.get()) {
-			for (auto &child : op->children) {
-				if (child) {
-					child = inject(std::move(child));
+			if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+				auto &join = op->Cast<LogicalComparisonJoin>();
+				if (join.filter_pushdown) {
+					for (auto &probe : join.filter_pushdown->probe_info) {
+						for (auto &column : probe.columns) {
+							native_probes[probe.dynamic_filters.get()].push_back(&column);
+						}
+					}
 				}
+			}
+			for (auto &child : op->children) {
+				child = inject(std::move(child));
 			}
 			return op;
 		}
@@ -823,6 +860,15 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 			return make_uniq<LogicalEmptyResult>(std::move(op));
 
 		case TableTransferResult::Kind::MemoryScan: {
+			auto *get = ScannerFilterSet::GetPushdownScan(*op);
+			vector<JoinFilterPushdownColumn *> targets;
+			if (get && get->dynamic_filters) {
+				auto found = native_probes.find(get->dynamic_filters.get());
+				if (found == native_probes.end()) {
+					return op;
+				}
+				targets = found->second;
+			}
 			// Pending expr filter never baked — the original op still holds
 			// the FILTER chain; MemoryScan would strip it.
 			if (result.scanner->HasPendingExprFilter()) {
@@ -845,7 +891,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 			auto new_table_index = optimizer.binder.GenerateTableIndex();
 			auto input_table_index = optimizer.binder.GenerateTableIndex();
 			if (auto scan = BuildMemoryScan(excitation_mgr, *result.scanner, result.owns_materialized_data,
-			                                old_bindings, op->types, new_table_index, input_table_index)) {
+			                                old_bindings, op->types, new_table_index, input_table_index, get, targets)) {
 				auto new_bindings = scan->GetColumnBindings();
 				D_ASSERT(old_bindings.size() == new_bindings.size());
 				for (idx_t i = 0; i < old_bindings.size(); i++) {
