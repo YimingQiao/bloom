@@ -796,9 +796,7 @@ idx_t TableMaterialization::Count() const {
 // distinct groups containing survivor row IDs, including partial groups.
 static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data, idx_t rowid_column,
                                  const vector<StorageIndex> &payload_columns, bool log) {
-	static constexpr idx_t SCAN_ROWS_PER_FETCH_ROW = 200; // At most 0.5% density.
-	static constexpr idx_t DICT_FSST_SCAN_ROWS_PER_FETCH_ROW = 500; // At most 0.2% density.
-	auto scan_rows_per_fetch = SCAN_ROWS_PER_FETCH_ROW;
+	idx_t max_rows_per_thousand = 5; // At most 0.5% density.
 	auto groups = storage.GetRowGroupCollection()->GetRowGroups();
 	unordered_set<idx_t> seen;
 	idx_t covered = 0, start = 0, end = 0;
@@ -835,14 +833,14 @@ static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data,
 					auto &data_column = group->GetNode().GetRawColumnData(column);
 					auto segment = data_column.GetSegmentTree().GetSegment(id - start);
 					if (segment->GetNode().GetCompressionFunction().type == CompressionType::COMPRESSION_DICT_FSST) {
-						scan_rows_per_fetch = DICT_FSST_SCAN_ROWS_PER_FETCH_ROW;
+						max_rows_per_thousand = 3; // At most 0.3% density.
 						break;
 					}
 				}
 			}
 		}
 	}
-	auto required_coverage = data.Count() * scan_rows_per_fetch;
+	auto required_coverage = (data.Count() * 1000 + max_rows_per_thousand - 1) / max_rows_per_thousand;
 	if (log) {
 		std::cerr << "[PayloadFetchDensity] rows=" << data.Count() << " covered_rows=" << covered
 		          << " fetch=" << (covered >= required_coverage) << '\n';

@@ -370,7 +370,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_LOG_TRANSFER_STEPS", false)));
 	config.AddExtensionOption("bloom_activate_small_tables",
 	                          "Initially activate connected base scans with at most 2048 rows and at most half the geometric mean base scan size",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(RPTOptimizerConfig().activate_small_tables));
 	config.AddExtensionOption(
 	    "bloom_excitation_threshold", "Re-excite below this fraction of the preceding cardinality", LogicalType::DOUBLE,
 	    Value::DOUBLE(EnvDoubleDefault("BLOOM_EXCITATION_THRESHOLD", 1.0)), ValidateExcitationThreshold);
