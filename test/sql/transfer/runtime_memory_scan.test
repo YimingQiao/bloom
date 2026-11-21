@@ -1,0 +1,37 @@
+# name: test/sql/transfer/runtime_memory_scan.test
+# description: A filtered materialized input receives native join filters after its columns are rebound.
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=4;
+
+statement ok
+CREATE TABLE users AS SELECT i::INTEGER id, (i%20000)::INTEGER k, i%7=0 keep FROM range(200000) t(i);
+
+statement ok
+CREATE TABLE posts AS SELECT i::INTEGER id, (i%200000)::INTEGER uid FROM range(600000) t(i);
+
+statement ok
+CREATE TABLE badges AS SELECT i::INTEGER k, i%13=0 keep FROM range(20000) t(i);
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_runtime_memory_scan.json';
+
+query I
+SELECT count(*) FROM users u JOIN posts p ON u.id=p.uid JOIN badges b ON u.k=b.k WHERE u.keep AND b.keep;
+----
+6597
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_matches(content, '"Function": "BLOOM_MEMORY_SCAN"[^}]*"Dynamic Filters":')
+FROM read_text('{TEST_DIR}/bloom_runtime_memory_scan.json');
+----
+true
