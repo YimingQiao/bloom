@@ -20,7 +20,7 @@ public:
 	ClientContext &context;
 
 public:
-	void Build(LogicalOperator &plan);
+	const char *Build(LogicalOperator &plan);
 	LogicalMaterializedCTE *GetCTE(TableIndex index) const;
 	bool HasRuntimeCTEInputs() const {
 		return !runtime_cte_inputs.empty();
@@ -69,6 +69,7 @@ public:
 
 private:
 	void AddTableOperator(LogicalOperator &op);
+	const char *excluded_input_reason = nullptr;
 
 	//! Two-pass extraction:
 	//!   Pass 1 (CollectJoins): walk the plan, collect inner equi-joins into

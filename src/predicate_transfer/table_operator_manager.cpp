@@ -87,10 +87,12 @@ LogicalMaterializedCTE *TableOperatorManager::GetCTE(TableIndex index) const {
 	return it == cte_definitions.end() ? nullptr : it->second;
 }
 
-void TableOperatorManager::Build(LogicalOperator &plan) {
+const char *TableOperatorManager::Build(LogicalOperator &plan) {
+	excluded_input_reason = nullptr;
 	contains_join_set_.clear();
 	CollectJoins(plan);
 	CollectTableOperators(plan);
+	return excluded_input_reason;
 }
 
 LogicalOperator *TableOperatorManager::GetTableOperator(idx_t table_idx) {
@@ -223,6 +225,10 @@ idx_t TableOperatorManager::GetScalarTableIndex(const LogicalOperator &op) {
 }
 
 void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
+	if (auto reason = OptimizerExecutionUnsafeReason(op, context)) {
+		excluded_input_reason = reason;
+		return;
+	}
 	op.estimated_cardinality = op.EstimateCardinality(context);
 	table_dfs_order.push_back(op);
 

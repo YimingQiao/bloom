@@ -144,19 +144,12 @@ void BaseGraphManager::AddEdgePair(LogicalOperator &left_node, vector<ColumnBind
 bool BaseGraphManager::Build(LogicalOperator &plan, const char *&skip_reason, bool require_union_transfer) {
 	skip_reason = "no_transfer_graph";
 	// 1. Discover all table operators and join operators in the plan.
-	table_operator_manager.Build(plan);
+	if (auto reason = table_operator_manager.Build(plan)) {
+		skip_reason = reason;
+	}
 	if (table_operator_manager.GetAllTableOperators().size() < 2) {
 		return false;
 	}
-	// Inspect exactly the subtrees Bloom may execute, not the outer joins that
-	// remain in DuckDB's runtime plan. Do this before sampling or materializing.
-	for (auto &entry : table_operator_manager.GetAllTableOperators()) {
-		if (auto reason = OptimizerExecutionUnsafeReason(entry.second.get(), context)) {
-			skip_reason = reason;
-			return false;
-		}
-	}
-
 	// 2. Translate joins into edges, then close under join-key equivalence.
 	auto &joins = table_operator_manager.GetAllJoinOperators();
 	bool has_union_transfer = ExtractEdgesInfo(joins);
