@@ -45,6 +45,7 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
@@ -845,7 +846,14 @@ static void InjectDefaultScanFilters(ExcitationGraphManager &manager, unique_ptr
 		for (idx_t i = 0; i < output_bindings.size(); i++) {
 			if (output_bindings[i] == binding) {
 				auto retained_filter = manager.RetainFilterForExecution(df.filter);
-				auto filter = RPTTableFilter(std::move(retained_filter), op->types[i]).GetFilter();
+				float threshold = 1.0f;
+				idx_t vectors = 0;
+				if (op->type == LogicalOperatorType::LOGICAL_CTE_REF) {
+					// A producer may have enforced the same domain before fanout.
+					// Let the final consumer stop probing when its rows already pass.
+					GetThresholdAndVectorsToCheck(SelectivityOptionalFilterType::BF, threshold, vectors);
+				}
+				auto filter = RPTTableFilter(std::move(retained_filter), op->types[i]).GetFilter(threshold, vectors);
 				BoundColumnRefExpression column(op->types[i], binding);
 				expressions.push_back(filter->ToExpression(column));
 				break;
