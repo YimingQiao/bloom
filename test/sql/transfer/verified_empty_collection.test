@@ -1,0 +1,50 @@
+# name: test/sql/transfer/verified_empty_collection.test
+# description: Finalization applies pending exact filters even when sampling predicts no survivors.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, flag BOOLEAN, payload VARCHAR);
+
+statement ok
+CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER, flag BOOLEAN, payload VARCHAR);
+
+statement ok
+CREATE TABLE d AS SELECT i::INTEGER AS id FROM range(1,100001) r(i);
+
+statement ok
+INSERT INTO a SELECT i,i,i%2=0 AND i<10000,repeat('abc',50) FROM range(1,100001) r(i);
+
+statement ok
+INSERT INTO b SELECT i,i,i%2=1 AND i<10000,repeat('xyz',100) FROM range(1,100001) r(i);
+
+statement ok
+SET threads=8;
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_verified_empty_collection.json';
+
+query II
+WITH r AS (SELECT b.*,row_number() OVER (PARTITION BY b.id%1000 ORDER BY b.id DESC) AS pos FROM b WHERE b.flag)
+SELECT count(*),max(length(a.payload)) FROM a JOIN d ON d.id=a.id JOIN r ON r.k=a.k WHERE a.flag AND a.id<2000 AND pos=1;
+----
+0	NULL
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_extract(content, '"total_rows_scanned": ([0-9]+)', 1)::BIGINT FROM read_text('{TEST_DIR}/bloom_verified_empty_collection.json');
+----
+0
+
+# A rare matching row must survive the exact check.
+query II
+WITH r AS (SELECT b.*,row_number() OVER (PARTITION BY b.id%1000 ORDER BY b.id DESC) AS pos FROM b WHERE b.flag OR b.id=100)
+SELECT count(*),max(length(a.payload)) FROM a JOIN d ON d.id=a.id JOIN r ON r.k=a.k WHERE a.flag AND a.id<2000 AND pos=1;
+----
+1	150

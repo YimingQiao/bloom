@@ -102,6 +102,9 @@ void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 			auto retained = RetainedMemoryUsage();
 			if (FitsMemoryBudget(retained, requested)) {
 				scanner->Compact();
+				if (!scanner->Count()) {
+					continue;
+				}
 				if (scanner->IsPruned()) {
 					// Keep the compact keys alive until the full collection is ready.
 					auto compacted_memory = RetainedMemoryUsage();
