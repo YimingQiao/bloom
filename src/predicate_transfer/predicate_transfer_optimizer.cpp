@@ -1,3 +1,14 @@
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/planner/bound_statement.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_unnest_expression.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
+#include "duckdb/planner/operator/logical_dependent_join.hpp"
+#include "duckdb/planner/operator/logical_unnest.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "predicate_transfer/post_transfer_join_optimizer.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "predicate_transfer/predicate_transfer_optimizer.hpp"
@@ -65,6 +76,142 @@ static bool ContainsVolatileExpression(LogicalOperator &op) {
 		}
 	}
 	return false;
+}
+
+static bool IsReadOnlyGroupPlan(const LogicalOperator &op, bool allow_mark = false) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN && op.children.size() == 1) {
+		return IsReadOnlyGroupPlan(*op.children[0], allow_mark);
+	}
+	if ((op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN && !(allow_mark && op.Cast<LogicalDependentJoin>().join_type == JoinType::MARK)) || op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE ||
+	    op.type == LogicalOperatorType::LOGICAL_COPY_TO_FILE || op.type == LogicalOperatorType::LOGICAL_COPY_DATABASE ||
+	    op.type == LogicalOperatorType::LOGICAL_SECURE_VIEW || op.type >= LogicalOperatorType::LOGICAL_INSERT) {
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!IsReadOnlyGroupPlan(*child, allow_mark)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// A probe key matching alternative columns of the same build tuple needs one
+// match per tuple, including when both columns contain the probe key.
+static void RewriteAlternativeKeyJoins(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		RewriteAlternativeKeyJoins(input, child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_ANY_JOIN) {
+		return;
+	}
+	auto &join = op->Cast<LogicalAnyJoin>();
+	if ((join.join_type != JoinType::LEFT && join.join_type != JoinType::INNER) ||
+	    join.children[1]->type != LogicalOperatorType::LOGICAL_GET ||
+	    join.condition->GetExpressionType() != ExpressionType::CONJUNCTION_OR) {
+		return;
+	}
+	auto &rhs = join.children[1]->Cast<LogicalGet>();
+	auto table = rhs.GetTable();
+	if (!table || !table->IsDuckTable() || join.HasSideEffects()) {
+		return;
+	}
+	auto left_bindings = join.children[0]->GetColumnBindings();
+	const BoundColumnRefExpression *common = nullptr;
+	vector<unique_ptr<Expression>> values;
+	for (auto &test : join.condition->Cast<BoundConjunctionExpression>().GetChildren()) {
+		if (test->GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+			return;
+		}
+		auto &cmp = test->Cast<BoundFunctionExpression>();
+		auto &lhs = BoundComparisonExpression::Left(cmp);
+		auto &right = BoundComparisonExpression::Right(cmp);
+		if (lhs.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+		    right.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto *key = &lhs.Cast<BoundColumnRefExpression>();
+		auto *value = &right.Cast<BoundColumnRefExpression>();
+		if (key->Binding().table_index == rhs.table_index) {
+			std::swap(key, value);
+		}
+		if (key->Depth() || value->Depth() || value->Binding().table_index != rhs.table_index ||
+		    std::find(left_bindings.begin(), left_bindings.end(), key->Binding()) == left_bindings.end() ||
+		    (common && common->Binding() != key->Binding()) || !key->GetReturnType().IsIntegral() ||
+		    key->GetReturnType() != value->GetReturnType()) {
+			return;
+		}
+		common = key;
+		values.push_back(value->Copy());
+	}
+	if (!common || values.size() < 2) {
+		return;
+	}
+	auto &system = Catalog::GetSystemCatalog(input.context);
+	auto lookup = [&](const Identifier &name) {
+		return Catalog::GetEntry<ScalarFunctionCatalogEntry>(
+		    input.context, QualifiedName(system.GetName(), Identifier::DefaultSchema(), name), OnEntryNotFound::RETURN_NULL);
+	};
+	auto make_list = lookup("list_value");
+	auto deduplicate = lookup("list_distinct");
+	if (!make_list || !deduplicate) {
+		return;
+	}
+	FunctionBinder binder(input.context);
+	ErrorData error;
+	auto list = binder.BindScalarFunction(*make_list, std::move(values), error);
+	if (!list) {
+		return;
+	}
+	vector<unique_ptr<Expression>> args;
+	args.push_back(std::move(list));
+	auto distinct = binder.BindScalarFunction(*deduplicate, std::move(args), error);
+	if (!distinct) {
+		return;
+	}
+	auto count = rhs.GetColumnBindings().size();
+	auto unnest = make_uniq<LogicalUnnest>(input.binder.GenerateTableIndex());
+	auto expr = make_uniq<BoundUnnestExpression>(common->GetReturnType());
+	expr->ChildMutable() = std::move(distinct);
+	unnest->expressions.push_back(std::move(expr));
+	auto result = make_uniq<LogicalComparisonJoin>(join.join_type);
+	auto expanded_key = make_uniq<BoundColumnRefExpression>(common->GetReturnType(),
+	                                                       ColumnBinding(unnest->unnest_index, ProjectionIndex(0)));
+	result->conditions.emplace_back(common->Copy(), std::move(expanded_key), ExpressionType::COMPARE_EQUAL);
+	LogicalJoin::MoveJoinState(join, *result);
+	if (result->right_projection_map.empty()) {
+		for (idx_t i = 0; i < count; ++i) {
+			result->right_projection_map.emplace_back(i);
+		}
+	}
+	unnest->children.push_back(std::move(join.children[1]));
+	result->children.push_back(std::move(join.children[0]));
+	result->children.push_back(std::move(unnest));
+	op = std::move(result);
+}
+
+// General relational rewrites that run on the bound plan before SSPT.
+static void ApplyNonTransferOptimizations(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (!IsReadOnlyGroupPlan(*plan)) {
+		return;
+	}
+	Value rewrite_keys;
+	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ORDER) &&
+	    input.context.TryGetCurrentSetting("bloom_alternative_key_hash_join", rewrite_keys) && rewrite_keys.GetValue<bool>()) {
+		RewriteAlternativeKeyJoins(input, plan);
+	}
+}
+
+void PredicateTransferOptimizer::RewriteBoundStatement(PlannerExtensionInput &input, BoundStatement &statement) {
+	auto &plan = statement.plan;
+	if (!plan) {
+		return;
+	}
+	Value enabled;
+	if (!Settings::Get<EnableOptimizerSetting>(input.context) || Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION) ||
+	    (input.context.TryGetCurrentSetting("enable_bloom", enabled) && !enabled.GetValue<bool>())) {
+		return;
+	}
+	ApplyNonTransferOptimizations(input, plan);
 }
 
 //! Prepared samples are keyed to committed table storage, while optimizer-time

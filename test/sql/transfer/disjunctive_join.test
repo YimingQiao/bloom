@@ -5,7 +5,7 @@
 require bloom
 
 statement ok
-SET disabled_optimizers='join_order';
+SET bloom_alternative_key_hash_join=false;
 
 statement ok
 SET threads=1;

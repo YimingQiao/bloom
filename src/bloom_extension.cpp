@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include "bloom_extension.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "predicate_transfer/cardinality_estimation/prepared_sampler.hpp"
 #include "predicate_transfer/config.hpp"
 #include "predicate_transfer/predicate_transfer_optimizer.hpp"
@@ -312,6 +313,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	config.AddExtensionOption("enable_bloom", "Enable the Bloom optimizer", LogicalType::BOOLEAN,
 	                          Value::BOOLEAN(EnvFlagDefault("BLOOM_ENABLE", true)));
+	config.AddExtensionOption("bloom_alternative_key_hash_join", "Rewrite alternative equality keys as a hash join",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("bloom_sample_cache_dir",
 	                          "Prepared-sample cache directory ('auto' stores it beside the database)",
 	                          LogicalType::VARCHAR, Value(EnvStringDefault("BLOOM_SAMPLE_CACHE_DIR", "auto")));
@@ -388,6 +391,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                              RPTSamplePreloadInit);
 	loader.RegisterFunction(preload_samples);
 
+	// A pre-optimizer callback invalidates DuckDB's decorrelated CTE dependencies even when it makes no edits.
+	PlannerExtension planner;
+	planner.post_bind_function = PredicateTransferOptimizer::RewriteBoundStatement;
+	config.GetCallbackManager().Register(std::move(planner));
 	config.GetCallbackManager().Register(BloomOptimizerExtension());
 }
 
