@@ -17,6 +17,17 @@
 #include "duckdb/storage/data_table.hpp"
 
 namespace duckdb {
+const BoundColumnRefExpression *GetDistinctCountColumn(const BoundAggregateExpression &count) {
+	auto &args = count.GetChildren();
+	auto &fn = count.Function();
+	if (!count.IsDistinct() || args.size() != 1 || count.StateExportMode() != AggregateStateExportMode::NONE ||
+	    fn.GetCatalogName() != "system" || fn.GetSchemaName() != "main" || fn.GetName() != "count" ||
+	    args[0]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	return &args[0]->Cast<BoundColumnRefExpression>();
+}
+
 namespace {
 struct CountDomains {
 	unordered_map<idx_t, LogicalGet *> scans;
@@ -36,19 +47,12 @@ struct CountDomains {
 static void RecordCountBounds(LogicalAggregate &group, CountDomains &domain) {
 	for (idx_t i = 0; i < group.expressions.size(); ++i) {
 		auto &count = group.expressions[i]->Cast<BoundAggregateExpression>();
-		auto &fn = count.Function();
-		if (!count.IsDistinct() || count.GetChildren().size() != 1 || fn.GetCatalogName() != "system" ||
-		    fn.GetSchemaName() != "main" || fn.GetName() != "count" ||
-		    count.StateExportMode() != AggregateStateExportMode::NONE || count.GetReturnType() != LogicalType::BIGINT) {
+		auto *column = GetDistinctCountColumn(count);
+		if (!column || column->Depth() || count.GetReturnType() != LogicalType::BIGINT) {
 			continue;
 		}
-		auto &arg = *count.GetChildren()[0];
-		if (arg.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-			continue;
-		}
-		auto &ref = arg.Cast<BoundColumnRefExpression>();
-		auto scan = domain.scans.find(ref.Binding().table_index.index);
-		if (ref.Depth() || scan == domain.scans.end()) {
+		auto scan = domain.scans.find(column->Binding().table_index.index);
+		if (scan == domain.scans.end()) {
 			continue;
 		}
 		auto table = scan->second->GetTable();

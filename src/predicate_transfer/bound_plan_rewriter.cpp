@@ -605,15 +605,6 @@ static void PregroupIndependentDefinitions(PlannerExtensionInput &input, Logical
 	}
 }
 
-static bool IsDistinctColumnCount(const BoundAggregateExpression &aggregate) {
-	auto &args = aggregate.GetChildren();
-	auto &fn = aggregate.Function();
-	return aggregate.IsDistinct() && args.size() == 1 && !aggregate.GetOrderBys() &&
-	       aggregate.StateExportMode() == AggregateStateExportMode::NONE && fn.GetCatalogName() == "system" &&
-	       fn.GetSchemaName() == "main" && fn.GetName() == "count" &&
-	       args[0]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
-}
-
 // Rows rejected by COUNT(DISTINCT x) FILTER still establish a group, but
 // none of their x values contribute. Deduplicate one NULL for those rows.
 static void MaskFilteredCountKey(LogicalOperator &op) {
@@ -626,11 +617,12 @@ static void MaskFilteredCountKey(LogicalOperator &op) {
 	auto &group = op.Cast<LogicalAggregate>();
 	for (auto &expr : group.expressions) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
-		if (!IsDistinctColumnCount(aggregate)) {
+		auto *column = GetDistinctCountColumn(aggregate);
+		if (!column || aggregate.GetOrderBys()) {
 			continue;
 		}
 		auto &args = aggregate.GetChildrenMutable();
-		if (UniqueNonNullJoinKey(*group.children[0], args[0]->Cast<BoundColumnRefExpression>().Binding())) {
+		if (UniqueNonNullJoinKey(*group.children[0], column->Binding())) {
 			aggregate.GetAggregateTypeMutable() = AggregateType::NON_DISTINCT;
 			continue;
 		}
