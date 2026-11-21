@@ -519,7 +519,8 @@ static bool ShouldDeferPayload(ClientContext &context, LogicalOperator &plan, Lo
 	                       ? MinValue(1.0, double(estimated_rows.GetIndex()) / base_rows)
 	                       : 1.0;
 	bool small_result = estimated_rows.IsValid() && estimated_rows.GetIndex() <= 8192 && selectivity <= 0.005;
-	bool use_late = deferred > 0 && (small_result || deferred * (1.0 - selectivity) > kept * threshold);
+	bool wide_payload = deferred >= 8 * kept;
+	bool use_late = deferred > 0 && (wide_payload || small_result || deferred * (1.0 - selectivity) > kept * threshold);
 	if (log && table) {
 		double deferred_bytes = estimated_rows.IsValid() ? estimated_rows.GetIndex() * deferred : 0;
 		std::cerr << "  [LateBytes] table=" << table->name << " deferred=" << deferred << " retained=" << kept
