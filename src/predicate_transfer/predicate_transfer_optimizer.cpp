@@ -1,3 +1,11 @@
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/settings.hpp"
@@ -93,6 +101,396 @@ static bool IsReadOnlyGroupPlan(const LogicalOperator &op, bool allow_mark = fal
 		}
 	}
 	return true;
+}
+
+// Either input can supply a unique key when the opposite input can match
+// at most once. Unmatched rows may repeat NULL, which COUNT ignores.
+static bool UniqueNonNullJoinKey(LogicalOperator &input, ColumnBinding key) {
+	if (input.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = input.Cast<LogicalGet>();
+		return get.function.GetName() == "seq_scan" && TableOperatorManager::IsPrimaryKeyColumn(get, key) &&
+		       get.GetColumnType(get.GetColumnIndex(key)).IsIntegral();
+	}
+	if (input.type == LogicalOperatorType::LOGICAL_FILTER) {
+		return UniqueNonNullJoinKey(*input.children[0], key);
+	}
+	if (input.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return false;
+	}
+	auto &join = input.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::INNER && join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) {
+		return false;
+	}
+	for (idx_t side = 0; side < 2; ++side) {
+		auto &source = *input.children[side];
+		auto &other = *input.children[1 - side];
+		if (other.type != LogicalOperatorType::LOGICAL_GET || !UniqueNonNullJoinKey(source, key)) {
+			continue;
+		}
+		for (auto &condition : join.conditions) {
+			if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+				continue;
+			}
+			auto &arg = side ? condition.GetLHS() : condition.GetRHS();
+			if (arg.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+			    UniqueNonNullJoinKey(other, arg.Cast<BoundColumnRefExpression>().Binding())) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// A 0/1 indicator can be summed per key and then across preserved rows.
+// Evaluate its NULL-extended value once for outer rows with no match.
+// Fold literal casts and arithmetic on a copy before checking whether a
+// preserved-side predicate could throw when evaluated at a different point.
+static void FoldGroupConstants(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { FoldGroupConstants(context, child); });
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !expr->IsFoldable() ||
+	    expr->IsVolatile() || expr->HasParameter()) {
+		return;
+	}
+	auto &fn = expr->Cast<BoundFunctionExpression>().Function();
+	if (expr->GetExpressionType() != ExpressionType::OPERATOR_CAST &&
+	    (fn.GetCatalogName() != "system" || fn.GetSchemaName() != "main" ||
+	     (fn.GetName() != "+" && fn.GetName() != "-"))) {
+		return;
+	}
+	for (auto &child : expr->Cast<BoundFunctionExpression>().GetChildren()) {
+		if (child->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+			return;
+		}
+	}
+	Value result;
+	if (ExpressionExecutor::TryEvaluateScalar(context, *expr, result)) {
+		expr = make_uniq<BoundConstantExpression>(std::move(result));
+	}
+}
+
+static bool ClassifyIndicator(ClientContext &context, Expression &expr, TableIndex fact,
+                              const vector<ColumnBinding> &left, bool &is_right, Value &missing) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CASE || expr.IsVolatile() ||
+	    expr.HasSubquery() || expr.HasParameter() || expr.GetReturnType() != LogicalType::INTEGER) {
+		return false;
+	}
+	auto normalized = expr.Copy();
+	FoldGroupConstants(context, normalized);
+	if (normalized->CanThrow()) {
+		return false;
+	}
+	auto binary = [](const Expression &e) {
+		if (e.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+			return false;
+		}
+		auto &v = e.Cast<BoundConstantExpression>().GetValue();
+		return !v.IsNull() && (v.GetValue<int32_t>() == 0 || v.GetValue<int32_t>() == 1);
+	};
+	auto &cases = normalized->Cast<BoundCaseExpression>();
+	if (!binary(cases.Else())) {
+		return false;
+	}
+	for (auto &check : cases.CaseChecks()) {
+		if (!binary(*check.then_expr)) {
+			return false;
+		}
+	}
+	bool legal = true, uses_left = false;
+	is_right = false;
+	ExpressionIterator::EnumerateExpression(normalized, [&](unique_ptr<Expression> &part) {
+		if (part->GetExpressionType() == ExpressionType::BOUND_REF) {
+			legal = false;
+		} else if (part->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+			auto &col = part->Cast<BoundColumnRefExpression>();
+			bool l = std::find(left.begin(), left.end(), col.Binding()) != left.end();
+			bool r = col.Binding().table_index == fact;
+			legal &= !col.Depth() && (l || r);
+			uses_left |= l;
+			is_right |= r;
+			part = make_uniq<BoundConstantExpression>(Value(col.GetReturnType()));
+		}
+	});
+	return legal && (uses_left != is_right) && (!is_right ||
+	       (ExpressionExecutor::TryEvaluateScalar(context, *normalized, missing) && !missing.IsNull()));
+}
+
+// The product of a signed value up to 32 bits and a BIGINT match count
+// fits in HUGEINT. A NULL value stays NULL for every duplicated row.
+static bool IsPreservedSumValue(ClientContext &context, const Expression &arg, const vector<ColumnBinding> &left) {
+	auto kind = arg.GetReturnType().id();
+	if (kind != LogicalTypeId::TINYINT && kind != LogicalTypeId::SMALLINT && kind != LogicalTypeId::INTEGER) {
+		return false;
+	}
+	auto col = &arg;
+	if (arg.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = arg.Cast<BoundOperatorExpression>().GetChildren();
+		if (children.size() != 2) {
+			return false;
+		}
+		auto fallback = children[1]->Copy();
+		FoldGroupConstants(context, fallback);
+		if (fallback->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+			return false;
+		}
+		col = children[0].get();
+	}
+	if (col->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &ref = col->Cast<BoundColumnRefExpression>();
+	return !ref.Depth() && std::find(left.begin(), left.end(), ref.Binding()) != left.end();
+}
+
+// When the group contains the left join key, all of its rows see the same
+// set of matching right keys. Count that set once, before joining it to an
+// already expanded input. Other distinct counts ignore the removed copies.
+static void PregroupOuterCounts(PlannerExtensionInput &input, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		PregroupOuterCounts(input, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto &group = op.Cast<LogicalAggregate>();
+	auto &source = *group.children[0];
+	const bool filtered = source.type == LogicalOperatorType::LOGICAL_FILTER;
+	auto &join_input = filtered ? *source.children[0] : source;
+	if (join_input.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &join = join_input.Cast<LogicalComparisonJoin>();
+	if (group.expressions.size() < 2 || group.grouping_sets.size() > 1 || !group.grouping_functions.empty() ||
+	    (group.grouping_sets.size() == 1 && group.grouping_sets[0].size() != group.groups.size()) ||
+	    join.join_type != JoinType::LEFT || join.conditions.size() != 1 || join.HasProjectionMap() ||
+	    join.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	    join.children[1]->type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &fact = join.children[1]->Cast<LogicalGet>();
+	auto &on = join.conditions[0];
+	if (!on.IsComparison() || on.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+	    on.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	    on.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return;
+	}
+	auto fk = on.GetRHS().Cast<BoundColumnRefExpression>().Binding();
+	if (fact.function.GetName() != "seq_scan" || fk.table_index != fact.table_index ||
+	    TableOperatorManager::IsPrimaryKeyColumn(fact, fk)) {
+		return;
+	}
+	bool grouped_on_key = false;
+	auto left = join.children[0]->GetColumnBindings();
+	if (filtered) {
+		if (!source.Cast<LogicalFilter>().projection_map.empty()) {
+			return;
+		}
+		for (auto &predicate : source.expressions) {
+			if (predicate->CanThrow()) {
+				auto checked = predicate->Copy();
+				FoldGroupConstants(input.context, checked);
+				if (checked->CanThrow()) {
+					return;
+				}
+			}
+			if (predicate->IsVolatile() || predicate->HasSubquery() || predicate->HasParameter()) {
+				return;
+			}
+			bool preserved_only = true;
+			ExpressionIterator::EnumerateExpression(predicate, [&](unique_ptr<Expression> &expr) {
+				if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+					auto &col = expr->Cast<BoundColumnRefExpression>();
+					preserved_only &= !col.Depth() && std::find(left.begin(), left.end(), col.Binding()) != left.end();
+				} else if (expr->GetExpressionType() == ExpressionType::BOUND_REF) {
+					preserved_only = false;
+				}
+			});
+			if (!preserved_only) {
+				return;
+			}
+		}
+	}
+
+	for (auto &key : group.groups) {
+		if (key->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto id = key->Cast<BoundColumnRefExpression>().Binding();
+		if (std::find(left.begin(), left.end(), id) == left.end()) {
+			return;
+		}
+		grouped_on_key |= id == on.GetLHS().Cast<BoundColumnRefExpression>().Binding();
+	}
+	if (!grouped_on_key) {
+		return;
+	}
+	struct Partial {
+		idx_t slot;
+		Identifier combine;
+		Value missing;
+	};
+	vector<Partial> counts;
+	vector<idx_t> weighted;
+	for (idx_t i = 0; i < group.expressions.size(); ++i) {
+		auto &agg = group.expressions[i]->Cast<BoundAggregateExpression>();
+		auto &fn = agg.Function();
+		auto &args = agg.GetChildren();
+		if (agg.GetFilter() || agg.GetOrderBys() || args.empty() ||
+		    agg.StateExportMode() != AggregateStateExportMode::NONE || fn.GetCatalogName() != "system" ||
+		    fn.GetSchemaName() != "main") {
+			return;
+		}
+		// All rows of this group have the same right-side multiplicity.
+		// Repetition preserves an integral average and left-only DISTINCT
+		// collections. The latter have no specified input order here.
+		if (!agg.IsDistinct() && fn.GetName() == "avg" && args.size() == 1 &&
+		    IsPreservedSumValue(input.context, *args[0], left)) {
+			continue;
+		}
+		if (agg.IsDistinct() && (fn.GetName() == "string_agg" || fn.GetName() == "list" || fn.GetName() == "array_agg")) {
+			bool has_left = false;
+			for (auto &arg : args) {
+				if (arg->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+					continue;
+				}
+				if (arg->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+					return;
+				}
+				auto &ref = arg->Cast<BoundColumnRefExpression>();
+				if (ref.Depth() || std::find(left.begin(), left.end(), ref.Binding()) == left.end()) {
+					return;
+				}
+				has_left = true;
+			}
+			if (!has_left) {
+				return;
+			}
+			continue;
+		}
+		if (args.size() != 1) {
+			return;
+		}
+		if (!agg.IsDistinct() && (fn.GetName() == "max" || fn.GetName() == "min") &&
+		    args[0]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+			auto &col = args[0]->Cast<BoundColumnRefExpression>();
+			if (col.Depth() || !col.GetReturnType().IsIntegral()) {
+				return;
+			}
+			if (col.Binding().table_index == fact.table_index) {
+				counts.push_back({i, fn.GetName(), Value(agg.GetReturnType())});
+				continue;
+			}
+			if (std::find(left.begin(), left.end(), col.Binding()) != left.end()) {
+				continue;
+			}
+			return;
+		}
+		if (!agg.IsDistinct() && fn.GetName() == "sum" && agg.GetReturnType() == LogicalType::HUGEINT) {
+			if (IsPreservedSumValue(input.context, *args[0], left)) {
+				weighted.push_back(i);
+				continue;
+			}
+			Value missing;
+			bool right;
+			if (!ClassifyIndicator(input.context, *args[0], fact.table_index, left, right, missing)) {
+				return;
+			}
+			if (right) {
+				counts.push_back({i, Identifier("sum"), Value::HUGEINT(hugeint_t(missing.GetValue<int32_t>()))});
+			} else {
+				weighted.push_back(i);
+			}
+			continue;
+		}
+		if (!agg.IsDistinct() || fn.GetName() != "count" ||
+		    args[0]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto col = args[0]->Cast<BoundColumnRefExpression>().Binding();
+		if (col.table_index == fact.table_index) {
+			if (!UniqueNonNullJoinKey(fact, col)) {
+				return;
+			}
+			counts.push_back({i, Identifier("max"), Value::BIGINT(0)});
+		} else if (std::find(left.begin(), left.end(), col) == left.end()) {
+			return;
+		}
+	}
+	if ((counts.empty() && weighted.empty()) || counts.size() == group.expressions.size()) {
+		return;
+	}
+	auto group_index = input.binder.GenerateTableIndex();
+	auto aggregate_index = input.binder.GenerateTableIndex();
+	vector<unique_ptr<Expression>> inner_counts;
+	FunctionBinder binder(input.context);
+	for (auto &entry : counts) {
+		auto &count = group.expressions[entry.slot];
+		auto type = count->GetReturnType();
+		auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, type);
+		coalesce->GetChildrenMutable().push_back(make_uniq<BoundColumnRefExpression>(
+		    type, ColumnBinding(aggregate_index, ProjectionIndex(inner_counts.size()))));
+		coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(entry.missing));
+		vector<unique_ptr<Expression>> args;
+		args.push_back(std::move(coalesce));
+		auto aggregate = GetBuiltinAggregateFunction(input.context, entry.combine, {type});
+		auto maximum = binder.BindAggregateFunction(std::move(aggregate), std::move(args), nullptr, AggregateType::NON_DISTINCT);
+		maximum->SetAlias(count->GetAlias());
+		count->Cast<BoundAggregateExpression>().GetAggregateTypeMutable() = AggregateType::NON_DISTINCT;
+		inner_counts.push_back(std::move(count));
+		count = std::move(maximum);
+	}
+	if (!weighted.empty()) {
+		auto weight_binding = ColumnBinding(aggregate_index, ProjectionIndex(inner_counts.size()));
+		vector<unique_ptr<Expression>> empty;
+		inner_counts.push_back(binder.BindAggregateFunction(GetBuiltinAggregateFunction(input.context, "count_star", {}),
+		                                                  std::move(empty)));
+		for (auto idx : weighted) {
+			auto &expr = group.expressions[idx];
+			auto &indicator = expr->Cast<BoundAggregateExpression>().GetChildren()[0];
+			auto weight = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BIGINT);
+			weight->GetChildrenMutable().push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, weight_binding));
+			weight->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+			vector<unique_ptr<Expression>> args;
+			if (indicator->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+				auto yes = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, indicator->Copy(),
+				                                            make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+				args.push_back(make_uniq<BoundCaseExpression>(std::move(yes), std::move(weight),
+				                                             make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
+			} else {
+				vector<unique_ptr<Expression>> factors;
+				factors.push_back(BoundCastExpression::AddCastToType(input.context, indicator->Copy(), LogicalType::HUGEINT));
+				factors.push_back(BoundCastExpression::AddCastToType(input.context, std::move(weight), LogicalType::HUGEINT));
+				args.push_back(BindBuiltinScalarExpression(input.context, "*", std::move(factors)));
+			}
+			auto function = GetBuiltinAggregateFunction(input.context, "sum", {args[0]->GetReturnType()});
+			auto sum = binder.BindAggregateFunction(std::move(function), std::move(args));
+			sum->SetAlias(expr->GetAlias());
+			expr = std::move(sum);
+		}
+	}
+	auto partial = make_uniq<LogicalAggregate>(group_index, aggregate_index, std::move(inner_counts));
+	partial->groups.push_back(on.GetRHS().Copy());
+	partial->children.push_back(std::move(join.children[1]));
+	partial->ResolveOperatorTypes();
+	auto group_ref = make_uniq<BoundColumnRefExpression>(on.GetRHS().GetReturnType(),
+	                                                     ColumnBinding(group_index, ProjectionIndex(0)));
+	join.conditions[0] = JoinCondition(on.GetLHS().Copy(), std::move(group_ref), ExpressionType::COMPARE_EQUAL);
+	join.children[1] = std::move(partial);
+	join.ResolveOperatorTypes();
+	if (filtered) {
+		source.ResolveOperatorTypes();
+	}
+}
+
+static void PregroupIndependentDefinitions(PlannerExtensionInput &input, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && IsReadOnlyGroupPlan(*op.children[0]) &&
+	    !op.children[0]->HasSideEffects() && !ContainsVolatileExpression(*op.children[0])) {
+		PregroupOuterCounts(input, *op.children[0]);
+		PregroupIndependentDefinitions(input, *op.children[1]);
+		return;
+	}
+	for (auto &child : op.children) {
+		PregroupIndependentDefinitions(input, *child);
+	}
 }
 
 // A probe key matching alternative columns of the same build tuple needs one
@@ -192,12 +590,21 @@ static void RewriteAlternativeKeyJoins(PlannerExtensionInput &input, unique_ptr<
 // General relational rewrites that run on the bound plan before SSPT.
 static void ApplyNonTransferOptimizations(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (!IsReadOnlyGroupPlan(*plan)) {
+		if (plan->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && !plan->HasSideEffects() &&
+		    !ContainsVolatileExpression(*plan) &&
+		    !Optimizer::OptimizerDisabled(input.context, OptimizerType::DISTINCT_AGGREGATE_REWRITE)) {
+			PregroupIndependentDefinitions(input, *plan);
+		}
 		return;
 	}
 	Value rewrite_keys;
 	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ORDER) &&
 	    input.context.TryGetCurrentSetting("bloom_alternative_key_hash_join", rewrite_keys) && rewrite_keys.GetValue<bool>()) {
 		RewriteAlternativeKeyJoins(input, plan);
+	}
+	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::DISTINCT_AGGREGATE_REWRITE) &&
+	    !plan->HasSideEffects() && !ContainsVolatileExpression(*plan)) {
+		PregroupOuterCounts(input, *plan);
 	}
 }
 

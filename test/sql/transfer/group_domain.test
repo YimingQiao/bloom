@@ -1,0 +1,146 @@
+# name: test/sql/transfer/group_domain.test
+# description: Grouping a nullable fact by its join key preserves distinct counts and indicator sums.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE owners(id INTEGER, bucket VARCHAR);
+
+statement ok
+INSERT INTO owners VALUES (1,'a'),(1,'a'),(2,'b'),(3,'a'),(4,'b'),(NULL,'a');
+
+statement ok
+CREATE TABLE first_fact(id INTEGER PRIMARY KEY, owner INTEGER);
+
+statement ok
+INSERT INTO first_fact VALUES (11,1),(12,1),(13,3),(14,NULL);
+
+statement ok
+CREATE TABLE second_fact(id INTEGER PRIMARY KEY, owner INTEGER, flag INTEGER);
+
+statement ok
+INSERT INTO second_fact VALUES (21,1,1),(22,1,0),(23,1,1),(24,2,0),(25,NULL,1);
+
+query III
+SELECT d.id,count(DISTINCT a.id),count(DISTINCT b.id) FROM owners d
+LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.id,d.bucket ORDER BY d.id NULLS LAST;
+----
+1	2	3
+2	0	1
+3	1	0
+4	0	0
+NULL	0	0
+
+query IIIII
+SELECT d.id,count(DISTINCT a.id),count(DISTINCT b.id),
+sum(CASE WHEN b.flag=1 THEN 1 ELSE 0 END),
+sum(CASE WHEN b.flag IS NULL THEN 1 ELSE 0 END) FROM owners d
+LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	2	3	8	0
+2	0	1	0	0
+3	1	0	0	1
+4	0	0	0	1
+NULL	0	0	0	1
+
+# Grouping only by bucket can combine multiple join keys.
+query TII
+SELECT d.bucket,count(DISTINCT a.id),count(DISTINCT b.id) FROM owners d
+LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.bucket ORDER BY d.bucket;
+----
+a	3	3
+b	0	1
+
+# A left-dependent sum counts one copy per right match.
+query III
+SELECT d.id,count(DISTINCT b.id),sum(CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END) FROM owners d
+LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	3	12
+2	1	0
+3	0	1
+4	0	0
+NULL	0	0
+
+query IIIII
+SELECT d.id,count(DISTINCT a.id),
+sum(CASE WHEN a.id=11 THEN 1 ELSE 0 END),
+sum(CASE WHEN b.flag=1 THEN 1 ELSE 0 END),
+sum(CASE WHEN b.flag IS NULL THEN 1 ELSE 0 END) FROM owners d
+LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	2	6	8	0
+2	0	0	0	0
+3	1	0	0	1
+4	0	0	0	1
+NULL	0	0	0	1
+
+# A predicate on the preserved side retains the same multiplicities.
+query III
+SELECT d.id,count(DISTINCT a.id),sum(CASE WHEN b.flag=1 THEN 1 ELSE 0 END)
+FROM owners d LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+WHERE d.bucket='a' GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	2	8
+3	1	0
+NULL	0	0
+
+# A predicate on the nullable side can observe null extension.
+query III
+SELECT d.id,count(DISTINCT a.id),sum(CASE WHEN b.flag=1 THEN 1 ELSE 0 END)
+FROM owners d LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+WHERE b.flag=1 OR b.id IS NULL GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	2	8
+3	1	0
+4	0	0
+NULL	0	0
+
+statement ok
+ALTER TABLE first_fact ADD COLUMN amount INTEGER;
+
+statement ok
+UPDATE first_fact SET amount=CASE id WHEN 11 THEN 2147483647 WHEN 12 THEN -3 END;
+
+# Signed weights can exceed INT32. NULL, COALESCE and missing matches differ.
+query IIII
+SELECT d.id,count(DISTINCT b.id),sum(a.amount),sum(coalesce(a.amount,-2))
+FROM owners d LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	3	12884901864	12884901864
+2	1	NULL	-2
+3	0	NULL	-2
+4	0	NULL	-2
+NULL	0	NULL	-2
+
+# Pre-aggregate matching right rows once per key. Missing and all-NULL
+# matches must keep the same outer-join defaults and aggregate results.
+statement ok
+UPDATE second_fact SET flag=NULL WHERE owner=2;
+
+foreach enabled true false
+
+statement ok
+SET enable_bloom={enabled};
+
+query IIIIIITT
+SELECT d.id, sum(coalesce(a.amount,-2)), avg(coalesce(a.amount,-2)),
+       min(b.flag), max(b.flag), count(DISTINCT a.id),
+       string_agg(DISTINCT d.bucket, ', '), list_sort(list(DISTINCT a.id))
+FROM owners d LEFT JOIN first_fact a ON d.id=a.owner LEFT JOIN second_fact b ON d.id=b.owner
+GROUP BY d.id ORDER BY d.id NULLS LAST;
+----
+1	12884901864	1073741822	0	1	2	a	[11, 12]
+2	-2	-2	NULL	NULL	0	b	[NULL]
+3	-2	-2	NULL	NULL	1	a	[13]
+4	-2	-2	NULL	NULL	0	b	[NULL]
+NULL	-2	-2	NULL	NULL	0	a	[NULL]
+
+endloop
