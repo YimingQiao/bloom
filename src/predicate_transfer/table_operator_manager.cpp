@@ -1,13 +1,13 @@
-#include "predicate_transfer/cte_filter_pushdown.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
-#include "predicate_transfer/join_graph/filter_target.hpp"
+#include "predicate_transfer/cte_filter_pushdown.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "predicate_transfer/join_graph/key_column.hpp"
+#include "predicate_transfer/join_graph/filter_target.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
-#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -271,26 +271,11 @@ void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
 // Two-pass extraction
 //===--------------------------------------------------------------------===//
 //
-// Conceptual model: PT cuts the plan tree at every inner equi-join boundary.
-// The children of those joins are exactly the table operators; everything
-// between joins (FILTER, PROJECTION, AGG, CROSS_PRODUCT, MARK JOIN, …) is
-// just *part of* the table operator subtree on that side.
-//
-//   Pass 1 — CollectJoins: walk the tree, collect inner equi-joins into
-//     join_operators, and mark every operator whose subtree contains at
-//     least one inner equi-join in contains_join_set_.
-//
-//   Pass 2 — CollectTableOperators: any subtree NOT in contains_join_set_
-//     becomes a table operator (admitted at its root). When descending
-//     through contains_join_set_ operators, record PROJECTION/AGG renames
-//     so upstream join conditions can resolve through to the admitted
-//     subtree's table_index.
-//
-// Operators that are opaque to the outer scope (RECURSIVE_CTE, WINDOW,
-// UNION/EXCEPT/INTERSECT) are NOT recursed into in pass 1 — joins inside
-// them are private to that subtree and irrelevant to the outer join graph.
-// In pass 2 they fall into the "no inner equi-join below" branch and get
-// admitted as a single table operator each.
+// CollectJoins records candidate join conditions and marks boundaries that
+// must remain visible (including CTE consumers, windows and set operations).
+// CollectTableOperators then registers executable inputs and records column
+// renames across the boundaries. Edge extraction resolves keys against those
+// registered inputs and decides which direction can receive a filter.
 
 bool TableOperatorManager::HasTransferCondition(const LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
@@ -309,19 +294,21 @@ bool TableOperatorManager::HasTransferCondition(const LogicalOperator &op) {
 	case JoinType::SEMI:
 	case JoinType::RIGHT_SEMI:
 		break;
+	case JoinType::SINGLE:
+		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			break;
+		}
+		return false;
 	default:
 		return false;
 	}
-	const bool allow_null_safe = join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT ||
+	const bool allow_null_safe = join.join_type == JoinType::SINGLE || join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT ||
 	                             (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
 	                              join.join_type == JoinType::INNER &&
 	                              (predicate_transfer_graph::IsGroupedInput(*op.children[0]) ||
 	                               predicate_transfer_graph::IsGroupedInput(*op.children[1])));
 	return std::any_of(join.conditions.begin(), join.conditions.end(), [&](const JoinCondition &jc) {
-		return jc.IsComparison() && (jc.GetComparisonType() == ExpressionType::COMPARE_EQUAL ||
-		       (allow_null_safe && jc.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) &&
-		       jc.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-		       jc.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+		return predicate_transfer_graph::IsColumnEquality(jc, allow_null_safe);
 	});
 }
 
@@ -428,7 +415,23 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 	// its inputs so outer equalities can restrict them before the nested loop.
 	subtree_has_boundary |= op.type == LogicalOperatorType::LOGICAL_ANY_JOIN &&
 	                        op.Cast<LogicalAnyJoin>().join_type == JoinType::INNER;
+	// A comparison above a scalar join can relate its payload to the preserved input.
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER &&
+	    op.children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	    op.children[0]->Cast<LogicalComparisonJoin>().join_type == JoinType::SINGLE) {
+		join_operators.push_back(op);
+		subtree_has_boundary = true;
+	}
 	if (HasTransferCondition(op)) {
+		if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+		    op.Cast<LogicalComparisonJoin>().join_type == JoinType::SINGLE) {
+			// Expose each input to a product on the preserved side.
+			auto &left = *op.children[0];
+			if (left.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+				CollectJoins(left);
+				contains_join_set_.insert(&left);
+			}
+		}
 		join_operators.push_back(op);
 		subtree_has_boundary = true;
 	}

@@ -67,6 +67,7 @@ private:
 	//! Parse join operators to populate neighbor_matrix.
 	bool ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators);
 
+	void AddScalarFilterEdges(LogicalOperator &filter);
 	void AddDisjunctiveEdges(LogicalOperator &join);
 
 	void AddCTEReceiverEdges(LogicalComparisonJoin &join);

@@ -4,8 +4,21 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/joinside.hpp"
 
 namespace duckdb::predicate_transfer_graph {
+
+// Only direct column equalities enter the graph. Callers opt in to NULL-safe
+// equality where the join direction and receiver's NULL semantics permit it.
+inline bool IsColumnEquality(const JoinCondition &condition, bool allow_null_safe = false) {
+	if (!condition.IsComparison()) {
+		return false;
+	}
+	auto type = condition.GetComparisonType();
+	return (type == ExpressionType::COMPARE_EQUAL || (allow_null_safe && type == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) &&
+	       condition.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+	       condition.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+}
 
 // A join filter hashes values. Finding a column somewhere inside an expression
 // is insufficient: e.g. CASE, COALESCE and rounded casts change its key.

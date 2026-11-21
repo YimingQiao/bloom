@@ -131,10 +131,16 @@ static const BoundColumnRefExpression *SingleInput(const Expression &expr) {
 	return valid ? input : nullptr;
 }
 
-enum class Domain { NONE, KEY, ROW_LOOKUP };
+// A source bounds the keys a plan can produce. A receiver must also be
+// safe to prune. Only CTE receivers follow equivalent keys across an inner join.
+enum class TraceMode { RECEIVER, CTE_RECEIVER, SOURCE, ROW_LOOKUP_SOURCE };
+
+static bool IsSource(TraceMode mode) {
+	return mode == TraceMode::SOURCE || mode == TraceMode::ROW_LOOKUP_SOURCE;
+}
 
 static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union, vector<FilterTarget> &targets,
-                  vector<const Expression *> *projections, Domain domain = Domain::NONE, bool equivalent_keys = false);
+                  vector<const Expression *> *projections, TraceMode mode = TraceMode::RECEIVER);
 
 static LogicalOperator *FindScanParent(LogicalOperator &op, LogicalGet &scan) {
 	for (auto &child : op.children) {
@@ -157,9 +163,7 @@ static bool TraceRowLookup(LogicalComparisonJoin &join, ColumnBinding output, bo
 		return false;
 	}
 	auto &cond = join.conditions[0];
-	if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
-	    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-	    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+	if (!IsColumnEquality(cond)) {
 		return false;
 	}
 	auto leaf = [&](ColumnBinding binding) {
@@ -186,7 +190,7 @@ static bool TraceRowLookup(LogicalComparisonJoin &join, ColumnBinding output, bo
 	vector<FilterTarget> winners;
 	vector<const Expression *> path;
 	Trace(*join.children[1], cond.GetRHS().Cast<BoundColumnRefExpression>().Binding(), false, winners, &path,
-	      Domain::KEY);
+	      TraceMode::SOURCE);
 	if (winners.size() != 1 || winners[0].input.type != LogicalOperatorType::LOGICAL_GET || winners[0].through_union ||
 	    !winners[0].projections.empty()) {
 		return false;
@@ -294,14 +298,14 @@ static void TraceChoice(LogicalAggregate &agg, idx_t index, idx_t arity, bool th
 		projections->pop_back();
 	}
 	Trace(*agg.children[0], value->Cast<BoundColumnRefExpression>().Binding(), through_union, targets, projections,
-	      Domain::KEY);
+	      TraceMode::SOURCE);
 	if (extract) {
 		projections->push_back(extract);
 	}
 }
 
 static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union, vector<FilterTarget> &targets,
-                  vector<const Expression *> *projections, Domain domain, bool equivalent_keys) {
+                  vector<const Expression *> *projections, TraceMode mode) {
 	auto outputs = op.GetColumnBindings();
 	auto found = std::find(outputs.begin(), outputs.end(), binding);
 	if (found == outputs.end()) {
@@ -316,14 +320,14 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 		return;
 	case LogicalOperatorType::LOGICAL_LIMIT:
 	case LogicalOperatorType::LOGICAL_TOP_N:
-		if (domain == Domain::NONE) {
+		if (!IsSource(mode)) {
 			return;
 		}
 		// The input bounds the output keys, even when only some rows survive.
-		Trace(*op.children[0], binding, through_union, targets, projections, domain, equivalent_keys);
+		Trace(*op.children[0], binding, through_union, targets, projections, mode);
 		return;
 	case LogicalOperatorType::LOGICAL_WINDOW:
-		if (domain == Domain::NONE) {
+		if (!IsSource(mode)) {
 			// A receiver must remove whole partitions of every window. A
 			// global window has no partition key and blocks the transfer.
 			for (auto &expr : op.expressions) {
@@ -336,17 +340,17 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 				}
 			}
 		}
-		Trace(*op.children[0], binding, through_union, targets, projections, domain, equivalent_keys);
+		Trace(*op.children[0], binding, through_union, targets, projections, mode);
 		return;
 	case LogicalOperatorType::LOGICAL_UNNEST: {
 		// Each output of arg_min/arg_max with N values came from its payload.
 		// This provides a superset for another scan, never a pushdown into the ranking.
 		if (binding.table_index != op.Cast<LogicalUnnest>().unnest_index) {
 			// UNNEST repeats each input row with its original grouping keys.
-			Trace(*op.children[0], binding, through_union, targets, projections, domain, equivalent_keys);
+			Trace(*op.children[0], binding, through_union, targets, projections, mode);
 			return;
 		}
-		if (domain == Domain::NONE || !projections ||
+		if (!IsSource(mode) || !projections ||
 		    op.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 			return;
 		}
@@ -364,21 +368,24 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 	}
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
 	case LogicalOperatorType::LOGICAL_FILTER:
-		Trace(*op.children[0], binding, through_union, targets, projections, domain, equivalent_keys);
+		Trace(*op.children[0], binding, through_union, targets, projections, mode);
 		return;
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
-		Trace(*op.children[1], binding, through_union, targets, projections, domain, equivalent_keys);
+		Trace(*op.children[1], binding, through_union, targets, projections, mode);
 		return;
 	case LogicalOperatorType::LOGICAL_ANY_JOIN:
-		if (op.Cast<LogicalAnyJoin>().join_type == JoinType::INNER) {
-			for (auto &child : op.children) {
-				Trace(*child, binding, through_union, targets, projections, domain, equivalent_keys);
-			}
+		if (op.Cast<LogicalAnyJoin>().join_type != JoinType::INNER) {
+			return;
+		}
+		[[fallthrough]];
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+		for (auto &child : op.children) {
+			Trace(*child, binding, through_union, targets, projections, mode);
 		}
 		return;
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		if ((domain == Domain::ROW_LOOKUP || domain == Domain::NONE) && projections &&
-		    TraceRowLookup(op.Cast<LogicalComparisonJoin>(), binding, through_union, domain == Domain::NONE, targets, *projections)) {
+		if ((mode == TraceMode::ROW_LOOKUP_SOURCE || !IsSource(mode)) && projections &&
+		    TraceRowLookup(op.Cast<LogicalComparisonJoin>(), binding, through_union, !IsSource(mode), targets, *projections)) {
 			return;
 		}
 		if (op.Cast<LogicalComparisonJoin>().join_type == JoinType::SEMI ||
@@ -386,60 +393,53 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 			auto &join = op.Cast<LogicalComparisonJoin>();
 			auto output_side = join.join_type == JoinType::SEMI ? 0 : 1;
 			// A matched semi-join key also belongs to the other side's domain.
-			if (domain != Domain::NONE) {
+			if (IsSource(mode)) {
 				for (auto &cond : join.conditions) {
-					if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+					if (!IsColumnEquality(cond)) {
 						continue;
 					}
 					auto &key = output_side ? cond.GetRHS() : cond.GetLHS();
 					auto &other = output_side ? cond.GetLHS() : cond.GetRHS();
-					if (key.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-					    other.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-					    key.Cast<BoundColumnRefExpression>().Binding() == binding) {
+					if (key.Cast<BoundColumnRefExpression>().Binding() == binding) {
 						auto before = targets.size();
 						Trace(*op.children[1 - output_side], other.Cast<BoundColumnRefExpression>().Binding(),
-						      through_union, targets, projections, Domain::KEY, equivalent_keys);
+						      through_union, targets, projections, TraceMode::SOURCE);
 						if (targets.size() != before) {
 							return;
 						}
 					}
 				}
 			}
-			Trace(*op.children[output_side], binding, through_union, targets, projections, domain, equivalent_keys);
+			Trace(*op.children[output_side], binding, through_union, targets, projections, mode);
 			return;
 		}
-		if (domain != Domain::NONE && op.Cast<LogicalComparisonJoin>().join_type == JoinType::SINGLE) {
-			Trace(*op.children[0], binding, through_union, targets, projections, domain, equivalent_keys);
+		if (IsSource(mode) && op.Cast<LogicalComparisonJoin>().join_type == JoinType::SINGLE) {
+			Trace(*op.children[0], binding, through_union, targets, projections, mode);
 		} else if (projections && (op.Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT ||
 		                           op.Cast<LogicalComparisonJoin>().join_type == JoinType::RIGHT)) {
 			// Only a preserved input can receive. For ordinary equality, NULL
 			// extension adds no matching key to the other input's domain.
 			auto side = op.Cast<LogicalComparisonJoin>().join_type == JoinType::LEFT ? 0 : 1;
-			Trace(*op.children[side], binding, through_union, targets, projections, domain, equivalent_keys);
-			if (domain != Domain::NONE && projections->empty()) {
-				Trace(*op.children[1 - side], binding, through_union, targets, projections, domain, equivalent_keys);
+			Trace(*op.children[side], binding, through_union, targets, projections, mode);
+			if (IsSource(mode) && projections->empty()) {
+				Trace(*op.children[1 - side], binding, through_union, targets, projections, mode);
 			}
 		} else if (op.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER) {
 			for (auto &child : op.children) {
-				Trace(*child, binding, through_union, targets, projections, domain, equivalent_keys);
+				Trace(*child, binding, through_union, targets, projections, mode);
 			}
-			if (equivalent_keys) {
+			if (mode == TraceMode::CTE_RECEIVER) {
 				// On the output of an inner join both matched keys carry the
 				// same value. Follow each into its own aggregate/CTE consumer.
 				for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
-					if (!cond.IsComparison() ||
-					    (cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
-					     cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
-					    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-					    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+					if (!IsColumnEquality(cond, true)) {
 						continue;
 					}
 					auto lhs = cond.GetLHS().Cast<BoundColumnRefExpression>().Binding();
 					auto rhs = cond.GetRHS().Cast<BoundColumnRefExpression>().Binding();
 					if (binding == lhs || binding == rhs) {
 						auto side = binding == lhs ? 1 : 0;
-						Trace(*op.children[side], side ? rhs : lhs, through_union, targets, projections, Domain::NONE,
-						      true);
+						Trace(*op.children[side], side ? rhs : lhs, through_union, targets, projections, TraceMode::CTE_RECEIVER);
 					}
 				}
 			}
@@ -453,7 +453,7 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 		for (auto &child : op.children) {
 			auto columns = child->GetColumnBindings();
 			if (slot < columns.size()) {
-				Trace(*child, columns[slot], true, targets, projections, domain, equivalent_keys);
+				Trace(*child, columns[slot], true, targets, projections, mode);
 			}
 		}
 		return;
@@ -464,7 +464,7 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 		auto &agg = op.Cast<LogicalAggregate>();
 		auto col = binding.column_index;
-		if (domain != Domain::NONE && projections && binding.table_index == agg.aggregate_index &&
+		if (IsSource(mode) && projections && binding.table_index == agg.aggregate_index &&
 		    col.GetIndex() < agg.expressions.size()) {
 			TraceChoice(agg, col.GetIndex(), 2, through_union, targets, projections);
 			return;
@@ -481,7 +481,7 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 	if (projections && key->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 		if (auto col = SingleInput(*key)) {
 			projections->push_back(key);
-			Trace(*op.children[0], col->Binding(), through_union, targets, projections, domain, equivalent_keys);
+			Trace(*op.children[0], col->Binding(), through_union, targets, projections, mode);
 			projections->pop_back();
 		}
 		return;
@@ -494,7 +494,7 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 	if (key->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 		auto &ref = key->Cast<BoundColumnRefExpression>();
 		if (!ref.Depth()) {
-			Trace(*op.children[0], ref.Binding(), through_union, targets, projections, domain, equivalent_keys);
+			Trace(*op.children[0], ref.Binding(), through_union, targets, projections, mode);
 		}
 	}
 }
@@ -502,14 +502,14 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 vector<FilterTarget> FindCTEFilterTargets(LogicalOperator &root, ColumnBinding output) {
 	vector<FilterTarget> result;
 	vector<const Expression *> projections;
-	Trace(root, output, false, result, &projections, Domain::NONE, true);
+	Trace(root, output, false, result, &projections, TraceMode::CTE_RECEIVER);
 	return result;
 }
 
 vector<FilterTarget> FindDomainSources(LogicalOperator &root, ColumnBinding output, bool include_row_lookup) {
 	vector<FilterTarget> result;
 	vector<const Expression *> projections;
-	Trace(root, output, false, result, &projections, include_row_lookup ? Domain::ROW_LOOKUP : Domain::KEY);
+	Trace(root, output, false, result, &projections, include_row_lookup ? TraceMode::ROW_LOOKUP_SOURCE : TraceMode::SOURCE);
 	return result;
 }
 

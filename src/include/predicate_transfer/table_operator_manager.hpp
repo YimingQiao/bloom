@@ -11,6 +11,7 @@ namespace duckdb {
 const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientContext &context);
 
 class LogicalMaterializedCTE;
+class LogicalGet;
 
 class TableOperatorManager {
 public:
@@ -21,12 +22,12 @@ public:
 
 public:
 	const char *Build(LogicalOperator &plan);
+	static bool IsPrimaryLookup(LogicalOperator &input, ColumnBinding key, bool allow_filtered = false);
+	static bool IsPrimaryKeyColumn(LogicalGet &get, ColumnBinding binding);
 	LogicalMaterializedCTE *GetCTE(TableIndex index) const;
 	bool HasRuntimeCTEInputs() const {
 		return !runtime_cte_inputs.empty();
 	}
-	static bool IsPrimaryLookup(LogicalOperator &input, ColumnBinding key, bool allow_filtered = false);
-	static bool IsPrimaryKeyColumn(LogicalGet &get, ColumnBinding binding);
 	const unordered_map<idx_t, reference<LogicalOperator>> &GetAllTableOperators() const {
 		return table_operators;
 	}
