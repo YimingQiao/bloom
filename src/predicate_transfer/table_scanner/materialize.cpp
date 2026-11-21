@@ -797,6 +797,7 @@ idx_t TableMaterialization::Count() const {
 static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data, idx_t rowid_column,
                                  const vector<StorageIndex> &payload_columns, bool log) {
 	static constexpr idx_t SCAN_ROWS_PER_FETCH_ROW = 200; // At most 0.5% density.
+	static constexpr idx_t DICT_FSST_SCAN_ROWS_PER_FETCH_ROW = 500; // At most 0.2% density.
 	auto scan_rows_per_fetch = SCAN_ROWS_PER_FETCH_ROW;
 	auto groups = storage.GetRowGroupCollection()->GetRowGroups();
 	unordered_set<idx_t> seen;
@@ -834,7 +835,7 @@ static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data,
 					auto &data_column = group->GetNode().GetRawColumnData(column);
 					auto segment = data_column.GetSegmentTree().GetSegment(id - start);
 					if (segment->GetNode().GetCompressionFunction().type == CompressionType::COMPRESSION_DICT_FSST) {
-						scan_rows_per_fetch = STANDARD_VECTOR_SIZE;
+						scan_rows_per_fetch = DICT_FSST_SCAN_ROWS_PER_FETCH_ROW;
 						break;
 					}
 				}
