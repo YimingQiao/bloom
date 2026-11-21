@@ -1,3 +1,4 @@
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "predicate_transfer/join_graph/filter_target.hpp"
 #include "predicate_transfer/join_graph/key_column.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -8,6 +9,20 @@
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 
 namespace duckdb::predicate_transfer_graph {
+
+bool IsGroupedInput(const LogicalOperator &input) {
+	auto *op = &input;
+	while (op->type == LogicalOperatorType::LOGICAL_PROJECTION || op->type == LogicalOperatorType::LOGICAL_FILTER) {
+		op = op->children.front().get();
+	}
+	return op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+}
+
+bool IsInputGroupKey(const LogicalAggregate &agg, ProjectionIndex col) {
+	return col.GetIndex() < agg.groups.size() &&
+	       std::all_of(agg.grouping_sets.begin(), agg.grouping_sets.end(),
+	                   [&](const GroupingSet &set) { return set.count(col) != 0; });
+}
 
 static bool IsValuePreservingCast(const Expression &expr) {
 	return expr.GetExpressionType() == ExpressionType::OPERATOR_CAST &&
@@ -125,10 +140,18 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 		return;
 	case LogicalOperatorType::LOGICAL_WINDOW:
 		if (!domain) {
-			return;
+			// A receiver must remove whole partitions of every window. A
+			// global window has no partition key and blocks the transfer.
+			for (auto &expr : op.expressions) {
+				const auto &parts = expr->Cast<BoundWindowExpression>().Partitions();
+				if (std::none_of(parts.begin(), parts.end(), [&](const unique_ptr<Expression> &part) {
+					    return part->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+					           part->Cast<BoundColumnRefExpression>().Binding() == binding;
+				    })) {
+					return;
+				}
+			}
 		}
-		// Passthrough bindings retain their values; a window's own output
-		// binding will not exist in its child.
 		Trace(*op.children[0], binding, through_union, targets, projections, domain, equivalent_keys);
 		return;
 	case LogicalOperatorType::LOGICAL_FILTER:
@@ -190,9 +213,7 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 		auto &agg = op.Cast<LogicalAggregate>();
 		auto col = binding.column_index;
-		if (binding.table_index != agg.group_index || col.GetIndex() >= agg.groups.size() ||
-		    agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty() ||
-		    (!agg.grouping_sets.empty() && !agg.grouping_sets.front().count(col))) {
+		if (binding.table_index != agg.group_index || !IsInputGroupKey(agg, col)) {
 			return;
 		}
 		key = agg.groups[col.GetIndex()].get();

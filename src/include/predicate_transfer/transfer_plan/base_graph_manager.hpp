@@ -67,6 +67,8 @@ private:
 	//! Parse join operators to populate neighbor_matrix.
 	bool ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators);
 
+	void AddDomainEdge(LogicalOperator &source_input, const BoundColumnRefExpression &source_key,
+	                   LogicalOperator &target_input, const BoundColumnRefExpression &target_key, bool null_safe = false);
 	void AddCTEReceiverEdges(LogicalComparisonJoin &join);
 
 	bool AddUnionEdges(LogicalOperator &source_input, LogicalOperator &source, ColumnBinding source_key,

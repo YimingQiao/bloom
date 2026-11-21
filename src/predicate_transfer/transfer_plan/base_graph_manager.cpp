@@ -270,12 +270,64 @@ static LogicalType ResolveSourceKeyType(const ColumnBinding &pre_rename, const C
 static bool IsHashEndpoint(const predicate_transfer_graph::FilterTarget &target, const LogicalType &type) {
 	auto bindings = target.input.GetColumnBindings();
 	auto it = std::find(bindings.begin(), bindings.end(), target.binding);
-	if (it == bindings.end() || target.input.types.size() != bindings.size() ||
-	    target.input.types[it - bindings.begin()] != type) {
+	if (it == bindings.end()) {
+		return false;
+	}
+	if (target.input.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = target.input.Cast<LogicalGet>();
+		auto col = target.binding.column_index;
+		if (target.binding.table_index != get.table_index || col.GetIndex() >= get.GetColumnIds().size() ||
+		    get.GetColumnType(get.GetColumnIds()[col]) != type) {
+			return false;
+		}
+	} else if (target.input.types.size() != bindings.size() || target.input.types[it - bindings.begin()] != type) {
 		return false;
 	}
 	auto value = target.Value(type);
 	return value && value->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+}
+
+void BaseGraphManager::AddDomainEdge(LogicalOperator &source_input, const BoundColumnRefExpression &source_key,
+                                     LogicalOperator &target_input, const BoundColumnRefExpression &target_key, bool null_safe) {
+	auto targets = predicate_transfer_graph::FindPredicateTargets(target_input, target_key.Binding());
+	if (targets.size() != 1 || targets.front().input.type != LogicalOperatorType::LOGICAL_GET) {
+		return;
+	}
+	auto &scan = targets.front().input.Cast<LogicalGet>();
+	if (null_safe) {
+		auto col = targets.front().binding.column_index;
+		if (!scan.function.statistics_extended || col.GetIndex() >= scan.GetColumnIds().size()) {
+			return;
+		}
+		TableFunctionGetStatisticsInput in(scan.bind_data.get(),scan.GetColumnIds()[col]);
+		auto stats = scan.function.statistics_extended(table_operator_manager.context, in);
+		if (!stats || stats->CanHaveNull()) {
+			return;
+		}
+	}
+	auto donors = predicate_transfer_graph::FindDomainSources(source_input, source_key.Binding());
+	if (donors.size() != 1) {
+		return;
+	}
+	auto &donor = donors.front();
+	auto &target = targets.front();
+	auto type = source_key.GetReturnType();
+	if (donor.through_union || target.through_union ||
+	    donor.input.type != LogicalOperatorType::LOGICAL_GET || target.input.type != LogicalOperatorType::LOGICAL_GET ||
+	    !IsHashEndpoint(donor, type) || !IsHashEndpoint(target, type)) {
+		return;
+	}
+	auto *source_op = table_operator_manager.GetTableOperator(donor.binding.table_index.index);
+	auto unwrap = [](LogicalOperator *op) {
+		while (op && op->type == LogicalOperatorType::LOGICAL_FILTER) {
+			op = op->children.front().get();
+		}
+		return op;
+	};
+	auto *target_op = table_operator_manager.GetTableOperator(target.binding.table_index.index);
+	if (source_op != target_op && unwrap(source_op) == &donor.input && unwrap(target_op) == &target.input) {
+		AddEdgePair(*source_op, {donor.binding}, *target_op, {target.binding}, {type}, true, false);
+	}
 }
 
 void BaseGraphManager::AddCTEReceiverEdges(LogicalComparisonJoin &join) {
@@ -401,6 +453,20 @@ static bool IsBelowRowBoundary(LogicalOperator &op, LogicalOperator &target, boo
 	return false;
 }
 
+static bool ProtectRowBoundary(LogicalOperator &input, LogicalOperator &node, ColumnBinding output,
+                              ColumnBinding resolved, const LogicalType &type) {
+	if (!IsBelowRowBoundary(input, node)) {
+		return false;
+	}
+	auto targets = predicate_transfer_graph::FindPredicateTargets(input, output);
+	for (const auto &target : targets) {
+		if (target.binding == resolved && !target.through_union && IsHashEndpoint(target, type)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>> &join_operators) {
 	// Parallel vectors of conditions for one (left_table, right_table) pair.
 	struct Conditions {
@@ -436,6 +502,23 @@ bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 		unordered_map<idx_t, unordered_map<idx_t, Conditions>> by_table_pair;
 
 		for (auto &cond : comp_join.conditions) {
+			if (cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
+			    cond.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+			    cond.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+				for (idx_t target = 0; target < 2; ++target) {
+					auto &input = *join.children[target];
+					const bool optional = comp_join.join_type == (target ? JoinType::LEFT : JoinType::RIGHT);
+					if (!optional && !(comp_join.join_type == JoinType::INNER && predicate_transfer_graph::IsGroupedInput(input))) {
+						continue;
+					}
+					auto &source = (target ? cond.GetLHS() : cond.GetRHS()).Cast<BoundColumnRefExpression>();
+					auto &key = (target ? cond.GetRHS() : cond.GetLHS()).Cast<BoundColumnRefExpression>();
+					// A NULL-safe comparison can prune a group only when its stored
+					// key cannot be NULL. AddDomainEdge checks the receiver's stats.
+					AddDomainEdge(*join.children[1 - target], source, input, key, true);
+				}
+				continue;
+			}
 			if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
 			    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
 			    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
@@ -480,12 +563,10 @@ bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 			bucket.right_bindings.push_back(right_binding);
 			bucket.types.push_back(left_key_type);
 
-			if (table_operator_manager.HasRuntimeCTEInputs()) {
-				bucket.protect_left |= table_operator_manager.IsRuntimeCTEInput(right_binding.table_index.index) ||
-				                       IsBelowRowBoundary(*join.children[0], *left_node);
-				bucket.protect_right |= table_operator_manager.IsRuntimeCTEInput(left_binding.table_index.index) ||
-				                        IsBelowRowBoundary(*join.children[1], *right_node);
-			}
+			bucket.protect_left |= table_operator_manager.IsRuntimeCTEInput(right_binding.table_index.index) ||
+			                       ProtectRowBoundary(*join.children[0], *left_node, left_expr.Binding(), left_binding, left_key_type);
+			bucket.protect_right |= table_operator_manager.IsRuntimeCTEInput(left_binding.table_index.index) ||
+			                        ProtectRowBoundary(*join.children[1], *right_node, right_expr.Binding(), right_binding, right_key_type);
 			if (!protect_left && !protect_right && !bucket.protect_left && !bucket.protect_right) {
 				UnionBindings(left_binding, right_binding, left_key_type, binding_parents, group_map);
 			}

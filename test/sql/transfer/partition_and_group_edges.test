@@ -1,0 +1,83 @@
+# name: test/sql/transfer/partition_and_group_edges.test
+# description: Transfer into whole window partitions and non-null grouping keys.
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE picks AS SELECT i::INTEGER k, i%701=0 keep FROM range(10000) t(i);
+
+statement ok
+CREATE TABLE events AS SELECT (i%10000)::INTEGER k, i::INTEGER id FROM range(100000) t(i);
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+query II
+SELECT count(*),sum(r) FROM (
+ SELECT k,rank() OVER (PARTITION BY k ORDER BY id) r FROM events
+) e JOIN picks USING(k) WHERE keep;
+----
+150	825
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom') WHERE event='transfer'
+ AND source_table LIKE '%.picks' AND destination_table LIKE '%.events';
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# One global window, a limit, or a join on a non-partition column blocks receipt.
+query III
+SELECT count(*),sum(r),sum(n) FROM (
+ SELECT k,rank() OVER (PARTITION BY k ORDER BY id) r,count(*) OVER () n FROM events
+) e JOIN picks USING(k) WHERE keep;
+----
+150	825	15000000
+
+query II
+SELECT count(*),sum(r) FROM (
+ SELECT k,rank() OVER (PARTITION BY k ORDER BY id) r FROM events ORDER BY id LIMIT 7500
+) e JOIN picks USING(k) WHERE keep;
+----
+11	11
+
+query II
+SELECT count(*),sum(r) FROM (
+ SELECT id,rank() OVER (PARTITION BY k ORDER BY id DESC) r FROM events
+) e JOIN picks ON e.id=picks.k WHERE keep;
+----
+15	150
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('Bloom') WHERE event='transfer'
+ AND source_table LIKE '%.picks' AND destination_table LIKE '%.events';
+----
+0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT count(*),sum(n) FROM (SELECT k,count(*) n FROM events GROUP BY k) e
+JOIN picks ON picks.k IS NOT DISTINCT FROM e.k WHERE keep;
+----
+15	150
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom') WHERE event='transfer'
+ AND source_table LIKE '%.picks' AND destination_table LIKE '%.events';
+----
+true
+
+# The NULL subtotal key has no corresponding row in the non-null input.
+query II
+SELECT count(*),sum(n) FROM (SELECT k,count(*) n FROM events GROUP BY ROLLUP(k)) e
+JOIN (SELECT k FROM picks WHERE keep UNION ALL SELECT NULL) p ON p.k IS NOT DISTINCT FROM e.k;
+----
+16	100150

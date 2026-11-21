@@ -2,7 +2,15 @@
 
 #include "duckdb/planner/logical_operator.hpp"
 
+namespace duckdb {
+class LogicalAggregate;
+}
+
 namespace duckdb::predicate_transfer_graph {
+
+bool IsGroupedInput(const LogicalOperator &input);
+//! Only keys present in every grouping set retain their input values.
+bool IsInputGroupKey(const LogicalAggregate &agg, ProjectionIndex col);
 
 // A necessary condition on an output column can be applied to each of these
 // inputs. Branches of a UNION ALL are alternatives, never equal to one another.

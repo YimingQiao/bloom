@@ -1,3 +1,4 @@
+#include "predicate_transfer/join_graph/filter_target.hpp"
 #include "predicate_transfer/join_graph/key_column.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
 #include "duckdb/main/settings.hpp"
@@ -258,8 +259,14 @@ bool TableOperatorManager::IsInnerEquiJoin(const LogicalOperator &op) {
 	default:
 		return false;
 	}
-	return std::any_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &jc) {
-		return jc.IsComparison() && jc.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+	const bool allow_null_safe = join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT ||
+	                             (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	                              join.join_type == JoinType::INNER &&
+	                              (predicate_transfer_graph::IsGroupedInput(*op.children[0]) ||
+	                               predicate_transfer_graph::IsGroupedInput(*op.children[1])));
+	return std::any_of(join.conditions.begin(), join.conditions.end(), [&](const JoinCondition &jc) {
+		return jc.IsComparison() && (jc.GetComparisonType() == ExpressionType::COMPARE_EQUAL ||
+		       (allow_null_safe && jc.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) &&
 		       jc.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 		       jc.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
 	});
@@ -358,7 +365,8 @@ void TableOperatorManager::RecordRenameOneLevel(LogicalOperator &op) {
 		}
 		auto old_refs = agg.GetColumnBindings();
 		for (size_t i = 0; i < agg.groups.size(); i++) {
-			if (agg.groups[i]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+			if (predicate_transfer_graph::IsInputGroupKey(agg, ProjectionIndex(i)) &&
+			    agg.groups[i]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 				auto &col_ref = agg.groups[i]->Cast<BoundColumnRefExpression>();
 				rename_col_bindings.insert({old_refs[i], col_ref.Binding()});
 			}
