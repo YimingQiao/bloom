@@ -652,6 +652,7 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::CollectOutgoingEdges(idx_t
 // A reference receives filters but never acts as a source. Combine all its
 // siblings' demands before installing a restriction on a shared definition.
 void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge>> &edges) {
+	CTEPredicates forwarded;
 	unordered_set<TableIndex> pending;
 	for (auto &edge : edges) {
 		if (!table_operator_manager.IsRuntimeCTEInput(edge->destination)) {
@@ -673,7 +674,7 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 			continue;
 		}
 		CTEPredicates predicates;
-		CollectCTEPredicates(*cte->children[1], id, predicates);
+		CollectCTEPredicates(*cte->children[1], id, predicates, &forwarded);
 		for (auto &ref : predicates) {
 			auto filters = cascade_filters_.find(ref.first.index);
 			if (filters == cascade_filters_.end()) {
@@ -693,21 +694,18 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 					args.push_back(make_uniq<BoundColumnRefExpression>(types[binding.column_index.GetIndex()], binding));
 				}
 				auto retained = RetainFilterForExecution(filter.filter);
-				if (args.size() == 1) {
-					auto predicate = RPTTableFilter(std::move(retained), args[0]->GetReturnType()).GetFilter();
-					ref.second.push_back(predicate->ToExpression(*args[0]));
-				} else {
-					ref.second.push_back(RPTTableFilter::MakeComposite(std::move(retained), std::move(args)));
-				}
+				// Consumers combine their predicates with OR, which requests both
+				// selection outputs on an already selected input.
+				ref.second.push_back(RPTTableFilter::MakeComposite(std::move(retained), std::move(args)));
 				state_.Lineage().RegisterCTEFilter(*ref.second.back(), filter.bindings, filter.acceptance);
 			}
 		}
 		unordered_set<idx_t> changed;
+		PruneDependentUnnestDemand(*cte, predicates);
 		PushCTEPredicates(cte->children[0], predicates, config.log_transfer_steps,
 		                  [&](LogicalOperator &input, const Expression &condition, bool on_scan) {
 			auto table = TableOperatorManager::GetScalarTableIndex(input);
 			if (input.type == LogicalOperatorType::LOGICAL_CTE_REF) {
-				state_.Lineage().ReceiveCTEPredicate(table, condition, false);
 				pending.insert(input.Cast<LogicalCTERef>().cte_index);
 				return;
 			}
@@ -718,7 +716,7 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 			    state_.Lineage().ReceiveCTEPredicate(table, condition, true)) {
 				changed.insert(table);
 			}
-		});
+		}, &forwarded);
 		for (auto table : changed) {
 			auto *op = table_operator_manager.GetTableOperator(table);
 			if (executor_.IsMaterialized(*op)) {

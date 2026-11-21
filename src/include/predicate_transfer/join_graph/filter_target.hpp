@@ -30,7 +30,7 @@ vector<FilterTarget> FindFilterTargets(LogicalOperator &root, ColumnBinding outp
 //! Trace consumer keys through equivalent inner-join outputs.
 vector<FilterTarget> FindCTEFilterTargets(LogicalOperator &root, ColumnBinding output);
 //! Sources bounding output values; never use this traversal to delete input rows.
-vector<FilterTarget> FindDomainSources(LogicalOperator &root, ColumnBinding output);
+vector<FilterTarget> FindDomainSources(LogicalOperator &root, ColumnBinding output, bool include_row_lookup = false);
 vector<FilterTarget> FindPredicateTargets(LogicalOperator &root, ColumnBinding output);
 
 } // namespace duckdb::predicate_transfer_graph

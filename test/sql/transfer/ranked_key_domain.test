@@ -1,0 +1,240 @@
+# name: test/sql/transfer/ranked_key_domain.test
+# description: Selected keys can filter the other side of an outer join without changing which rows win the ranking
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=4;
+
+statement ok
+CREATE TABLE ranked_keys AS
+SELECT i::INTEGER id, (i%2)::INTEGER grp, i::INTEGER score, 'item-'||i::VARCHAR label
+FROM range(100000) s(i);
+
+statement ok
+CREATE TABLE key_details AS SELECT (2*i)::INTEGER id, i::INTEGER value FROM range(100000) s(i);
+
+statement ok
+CALL enable_logging('Bloom', storage='memory');
+
+query III
+WITH winners AS (
+    SELECT id, label, row_number() OVER (PARTITION BY grp ORDER BY score DESC) AS rn
+    FROM ranked_keys WHERE score < 100
+), details AS (
+    SELECT id, sum(value) AS total FROM key_details GROUP BY id
+)
+SELECT count(*), sum(w.id), sum(d.total)
+FROM winners w LEFT JOIN details d ON w.id = d.id
+WHERE w.rn <= 2 AND w.label IS NOT NULL;
+----
+4	390	97
+
+query II
+SELECT count_if(source_table LIKE '%.ranked_keys' AND destination_table LIKE '%.key_details') > 0,
+       count_if(source_table LIKE '%.key_details' AND destination_table LIKE '%.ranked_keys')
+FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+true	0
+
+# The scalar arg_max rewrite (one winner per group) can send its input's
+# domain through a grouped outer join while preserving unmatched winners.
+statement ok
+CREATE TABLE detail_values AS SELECT (i*4)::INTEGER id, 1 v FROM range(50000) s(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query III
+WITH winners AS (
+    SELECT id, label, row_number() OVER (PARTITION BY grp ORDER BY score DESC) rn
+    FROM ranked_keys WHERE score < 101
+), details AS (
+    SELECT d.id, count(v.v) n
+    FROM key_details d LEFT JOIN detail_values v ON d.id = v.id GROUP BY d.id
+)
+SELECT count(*), sum(w.id), sum(d.n)
+FROM winners w LEFT JOIN details d ON w.id = d.id
+WHERE w.rn = 1 AND w.label IS NOT NULL;
+----
+2	199	1
+
+query II
+SELECT count_if(source_table LIKE '%.ranked_keys' AND destination_table LIKE '%.key_details') > 0,
+       count_if(source_table LIKE '%.key_details' AND destination_table LIKE '%.ranked_keys')
+FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
+----
+true	0
+
+# Removing rows before a global window changes the rankings of retained keys.
+statement ok
+CREATE TABLE selected_ids AS SELECT i::INTEGER id, i%10000=0 keep FROM range(40000) t(i);
+
+query II
+SELECT sum(rn),count(*)
+FROM (SELECT id,row_number() OVER (ORDER BY score) AS rn FROM ranked_keys) s
+JOIN selected_ids USING(id) WHERE keep;
+----
+60004	4
+
+# Keys that survive a semi join belong to the matching side too. Its
+# domain can filter group keys on the nullable side of a later outer join.
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+WITH winners AS (
+    SELECT id, row_number() OVER (ORDER BY score) rn FROM ranked_keys
+), matches AS (
+    SELECT w.id FROM winners w SEMI JOIN (SELECT id FROM selected_ids WHERE keep) s ON w.id=s.id
+    WHERE w.rn<=30000
+), details AS (
+    SELECT id, count(*) n FROM key_details GROUP BY id HAVING sum(value)>=0
+)
+SELECT count(*),sum(d.n) FROM matches m LEFT JOIN details d ON m.id=d.id;
+----
+3	3
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.selected_ids' AND destination_table LIKE '%.key_details';
+----
+true
+
+# A ranking can send its key domain into one input of an arbitrary inner join.
+# The OR join itself must see both alternatives, including matches on the second key.
+statement ok
+CREATE TABLE alternate_keys AS SELECT i::INTEGER k, (i+2)::INTEGER alt FROM range(1000) t(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+WITH winners AS (
+    SELECT id, label, row_number() OVER (PARTITION BY grp ORDER BY score DESC) rn
+    FROM ranked_keys WHERE score<100
+), details AS (
+    SELECT d.id,count(*) n FROM key_details d JOIN alternate_keys a ON a.k=d.id OR a.alt=d.id GROUP BY d.id
+)
+SELECT count(*),sum(n) FROM winners w LEFT JOIN details d USING(id) WHERE rn<=2 AND w.label IS NOT NULL;
+----
+4	4
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.ranked_keys' AND destination_table LIKE '%.key_details';
+----
+true
+
+# A ranking can send another column of the same physical row into a joined
+# aggregate. Stored keys deliberately differ from row IDs.
+statement ok
+CREATE TABLE row_payload AS
+SELECT (100000+i)::INTEGER id, (i%2)::INTEGER grp, i::INTEGER score, 'payload-'||i::VARCHAR label
+FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE payload_detail AS SELECT (100000+i)::INTEGER id FROM range(100000) t(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query III
+WITH winners AS (
+    SELECT id,label,row_number() OVER (PARTITION BY grp ORDER BY score DESC) rn
+    FROM row_payload WHERE score<100
+), counts AS (
+    SELECT d.id,count(v.id) n FROM payload_detail d LEFT JOIN payload_detail v ON d.id=v.id GROUP BY d.id
+)
+SELECT sum(w.id),sum(length(w.label)),sum(c.n)
+FROM winners w LEFT JOIN counts c ON w.id=c.id WHERE w.rn=1;
+----
+200197	20	2
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.row_payload' AND destination_table LIKE '%.payload_detail';
+----
+true
+
+# A CTE under a global window can bound a join key outside. An outer
+# selection must preserve the complete population being ranked.
+statement ok
+CREATE TABLE rank_probes AS SELECT i::INTEGER id, i IN (190,196) keep FROM range(100000) t(i);
+
+query II
+WITH candidates AS MATERIALIZED (SELECT id,score FROM ranked_keys WHERE score<1000),
+     ranked AS (SELECT c.id, rank() OVER (ORDER BY c.score) rn FROM candidates c)
+SELECT count(*),sum(r.rn) FROM ranked r JOIN rank_probes p ON r.id=p.id WHERE p.keep;
+----
+2	388
+
+# An unmatched group is preserved. Only the non-NULL winning keys can
+# match the downstream aggregate; its counts cannot filter the winners.
+statement ok
+CALL truncate_duckdb_logs();
+
+query IIII
+WITH winners AS (
+    SELECT id,grp,label,row_number() OVER (PARTITION BY grp ORDER BY score DESC) rn
+    FROM row_payload WHERE score<100
+), counts AS (
+    SELECT d.id,count(v.id) n FROM payload_detail d LEFT JOIN payload_detail v ON d.id=v.id GROUP BY d.id
+)
+SELECT count(*),sum(w.id),sum(length(w.label)),sum(c.n)
+FROM (VALUES (0),(1),(2)) g(grp) LEFT JOIN winners w ON g.grp=w.grp AND w.rn=1
+LEFT JOIN counts c ON w.id=c.id;
+----
+3	200197	20	2
+
+query I
+SELECT count(*)>0 FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.row_payload' AND destination_table LIKE '%.payload_detail';
+----
+true
+
+# NULL-safe equality matches two NULL keys. A Bloom filter that only stores
+# non-NULL keys must preserve the NULL group on the optional side.
+statement ok
+CREATE TABLE nullable_groups AS SELECT CASE WHEN i%100=0 THEN NULL ELSE i::INTEGER END k, i AS v FROM range(10000) t(i);
+
+query III
+WITH selected AS (SELECT k FROM nullable_groups WHERE v<3 GROUP BY k),
+     totals AS (SELECT k,count(*) n FROM nullable_groups GROUP BY k)
+SELECT count(*),sum(n),sum(n) FILTER (WHERE s.k IS NULL)
+FROM selected s LEFT JOIN totals t ON s.k IS NOT DISTINCT FROM t.k;
+----
+3	102	100
+
+query III
+WITH selected AS (SELECT k FROM nullable_groups WHERE v<3 GROUP BY k),
+     totals AS (SELECT k,count(*) n FROM nullable_groups GROUP BY k)
+SELECT count(*),sum(n),sum(n) FILTER (WHERE s.k IS NULL)
+FROM totals t RIGHT JOIN selected s ON s.k IS NOT DISTINCT FROM t.k;
+----
+3	102	100
+
+# A per-group row-ID winner can receive a filter on its partition key.
+# Filtering on the payload before choosing the winner would change the answer.
+statement ok
+CREATE TABLE selected_groups AS SELECT i::INTEGER grp FROM range(5000) t(i);
+
+statement ok
+CREATE TABLE histories AS
+SELECT (i%5000)::INTEGER grp, i::INTEGER seq, (i%3)::INTEGER payload, 'event-'||i::VARCHAR label
+FROM range(100000) t(i);
+
+query III
+WITH recent AS (SELECT *, row_number() OVER (PARTITION BY grp ORDER BY seq DESC) rn FROM histories)
+SELECT count(*),sum(r.seq),sum(length(r.label))
+FROM selected_groups s LEFT JOIN recent r ON s.grp=r.grp AND r.rn=1 WHERE s.grp<4;
+----
+4	380006	44
+
+query II
+WITH recent AS (SELECT *, row_number() OVER (PARTITION BY grp ORDER BY seq DESC) rn FROM histories)
+SELECT count(*),sum(r.seq)
+FROM selected_groups s JOIN recent r ON s.grp=r.payload AND r.rn=1 WHERE s.grp=0;
+----
+1667	162532500

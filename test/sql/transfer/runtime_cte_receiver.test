@@ -37,3 +37,54 @@ SELECT count(DISTINCT destination_table_id) FILTER (WHERE destination_table='CTE
 FROM duckdb_logs_parsed('Bloom') WHERE event='transfer';
 ----
 2	0	true
+
+# Overlapping receiver filters must partition a sliced chunk without duplicating or losing row IDs.
+statement ok
+CREATE TABLE people AS SELECT i::INTEGER AS id, (i%5)::INTEGER AS reputation FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE detail AS SELECT i::INTEGER AS id FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE first_keys AS SELECT i::INTEGER AS id, i%7=1 AS keep FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE last_keys AS SELECT i::INTEGER AS id, i%11=1 AS keep FROM range(100000) t(i);
+
+query II
+WITH x AS MATERIALIZED (SELECT p.id FROM people p JOIN detail d USING(id) WHERE p.reputation>1)
+SELECT (SELECT count(*) FROM x JOIN first_keys f ON x.id=f.id WHERE f.keep),
+       (SELECT count(*) FROM x JOIN last_keys l ON x.id=l.id WHERE l.keep);
+----
+8571	5454
+
+# Both references keep their scan identities when HAVING wraps the grouped key.
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+WITH x AS MATERIALIZED (SELECT f.k FROM fact f JOIN seed s USING(k)),
+     totals AS (SELECT k, sum(k) AS n FROM x GROUP BY k HAVING sum(k)>1234)
+SELECT (SELECT count(*) FROM totals JOIN dim USING(k) WHERE tag=0),
+       (SELECT count(*) FROM x JOIN dim USING(k) WHERE tag=2);
+----
+8765	10000
+
+query I
+SELECT count(DISTINCT destination_table_id) FROM duckdb_logs_parsed('Bloom')
+WHERE event='transfer' AND source_table LIKE '%.dim' AND destination_table='CTE_SCAN';
+----
+2
+
+# A derived CTE has two consumers and its producer also reads a shared CTE twice.
+# The two consumers need different subsets of the common id range.
+query II
+WITH raw AS MATERIALIZED (
+    SELECT p.id FROM people p JOIN detail d USING(id) WHERE p.reputation>1
+), grouped AS MATERIALIZED (
+    SELECT a.id, sum(b.id) total FROM raw a JOIN raw b USING(id) GROUP BY a.id
+)
+SELECT (SELECT count(*) FROM grouped g JOIN first_keys f USING(id) WHERE f.keep AND g.id<50000),
+       (SELECT count(*) FROM grouped g JOIN last_keys l USING(id) WHERE l.keep AND g.id<50000);
+----
+4285	2727

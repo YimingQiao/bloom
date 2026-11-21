@@ -1,0 +1,50 @@
+# name: test/sql/transfer/null_group_domain.test
+# description: Preserve NULL-safe matches when restricting the domain of a grouped input.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE group_events(k INTEGER, stamp INTEGER);
+
+statement ok
+INSERT INTO group_events VALUES (NULL,1),(NULL,9),(1,5),(1,7),(2,8);
+
+statement ok
+CREATE TABLE group_matches(k INTEGER, stamp INTEGER, enabled BOOLEAN);
+
+statement ok
+INSERT INTO group_matches VALUES (NULL,9,true),(1,7,true),(1,7,true),(NULL,1,true),(2,8,false);
+
+query II
+SELECT m.k,g.latest FROM group_matches m JOIN
+(SELECT k,max(stamp) AS latest FROM group_events GROUP BY k) g
+ON m.k IS NOT DISTINCT FROM g.k AND m.stamp=g.latest
+WHERE m.enabled ORDER BY m.k NULLS FIRST;
+----
+NULL	9
+1	7
+1	7
+
+statement ok
+CREATE TABLE group_nn AS SELECT * FROM group_events WHERE k IS NOT NULL;
+
+query II
+SELECT m.k,g.latest FROM group_matches m JOIN
+(SELECT k,max(stamp) AS latest FROM group_nn GROUP BY k) g
+ON m.k IS NOT DISTINCT FROM g.k AND m.stamp=g.latest
+WHERE m.enabled ORDER BY m.k NULLS FIRST;
+----
+1	7
+1	7
+
+# A grouping set can also produce a NULL key over entirely non-NULL storage.
+query II
+SELECT m.k,g.latest FROM group_matches m JOIN
+(SELECT k,max(stamp) AS latest FROM group_nn GROUP BY GROUPING SETS ((k),())) g
+ON m.k IS NOT DISTINCT FROM g.k AND m.stamp >= g.latest
+WHERE m.enabled ORDER BY m.k NULLS FIRST;
+----
+NULL	8
+1	7
+1	7

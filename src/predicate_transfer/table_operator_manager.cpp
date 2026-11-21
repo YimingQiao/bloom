@@ -1,3 +1,4 @@
+#include "predicate_transfer/cte_filter_pushdown.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "predicate_transfer/join_graph/filter_target.hpp"
@@ -293,6 +294,14 @@ bool TableOperatorManager::HasTransferCondition(const LogicalOperator &op) {
 }
 
 bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
+	// Its input is correlated with the current row. Keep the entire subtree in the native plan.
+	if (IsRuntimeUnnest(op)) {
+		contains_join_set_.insert(&op);
+		return true;
+	}
+	if (contains_join_set_.count(&op)) {
+		return true;
+	}
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 		auto &cte = op.Cast<LogicalMaterializedCTE>();
 		cte_definitions.emplace(cte.table_index, &cte);
@@ -301,7 +310,12 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 		contains_join_set_.insert(&op);
 		return true;
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE || op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+	// A runtime reference is a receiver identified by its own table index.
+	// Descend past HAVING and other wrappers to register that reference.
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
 		return false;
 	}
 	// Opaque value-producing subtrees (WINDOW / UNION / EXCEPT / INTERSECT)
@@ -323,6 +337,7 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 	// graph, since those joins may carry edges that PT can use.
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_UNNEST:
 	case LogicalOperatorType::LOGICAL_UNION:
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 	case LogicalOperatorType::LOGICAL_INTERSECT: {
@@ -348,10 +363,39 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 		return true;
 	}
 
+	// DuckDB fetches the payload of a late-materialized scan using row IDs
+	// from the build. Before that build executes, SSPT would scan its whole
+	// input and could replace the dynamic row-ID lookup with a memory scan.
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		auto *probe = op.children[0].get();
+		while (probe->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		       probe->type == LogicalOperatorType::LOGICAL_FILTER) {
+			probe = probe->children.front().get();
+		}
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		if (probe->type == LogicalOperatorType::LOGICAL_GET && join.filter_pushdown) {
+			auto &get = probe->Cast<LogicalGet>();
+			for (auto &filter : join.filter_pushdown->probe_info) {
+				for (auto &column : filter.columns) {
+					auto binding = column.probe_column_index;
+					if (binding.table_index == get.table_index &&
+					    binding.column_index.GetIndex() < get.GetColumnIds().size() &&
+					    get.GetColumnIds()[binding.column_index].IsRowIdColumn()) {
+						contains_join_set_.insert(probe);
+					}
+				}
+			}
+		}
+	}
 	// A join over runtime CTE scans cannot be executed as a single table
 	// operator. Its individual consumers remain SSPT receivers even when
 	// the join uses null-safe group-key equality.
-	bool subtree_has_boundary = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && DependsOnRuntimeCTE(op);
+	bool subtree_has_boundary = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	                            (op.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER || DependsOnRuntimeCTE(op));
+	// An arbitrary inner join has no transferable equality of its own. Expose
+	// its inputs so outer equalities can restrict them before the nested loop.
+	subtree_has_boundary |= op.type == LogicalOperatorType::LOGICAL_ANY_JOIN &&
+	                        op.Cast<LogicalAnyJoin>().join_type == JoinType::INNER;
 	if (HasTransferCondition(op)) {
 		join_operators.push_back(op);
 		subtree_has_boundary = true;
@@ -364,7 +408,10 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 	if (subtree_has_boundary) {
 		contains_join_set_.insert(&op);
 	}
-	return subtree_has_boundary;
+	// A grouped aggregate is transparent for its group keys. Do not let a
+	// FILTER above it hide the underlying input behind the aggregate index.
+	return subtree_has_boundary || (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+	                                !op.Cast<LogicalAggregate>().groups.empty());
 }
 
 void TableOperatorManager::RecordRenameOneLevel(LogicalOperator &op) {
@@ -419,15 +466,11 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op, bool has_j
 		CollectTableOperators(*op.children[1], has_join_above);
 		return;
 	}
-	// Applying an outer consumer filter below a window or a row limit could
-	// change which rows survive. Keep those CTE subtrees in the runtime plan.
-	if ((op.type == LogicalOperatorType::LOGICAL_WINDOW || op.type == LogicalOperatorType::LOGICAL_LIMIT ||
-	     op.type == LogicalOperatorType::LOGICAL_TOP_N) && DependsOnRuntimeCTE(op)) {
-		// An enclosing join must not push below this boundary. A top-level
-		// boundary still permits the joins inside its input to run SSPT.
-		if (!has_join_above) {
-			CollectTableOperators(*op.children[0], false);
-		}
+	// Expose joins inside row-limited CTE inputs. Edge extraction protects
+	// their inputs from predicates originating above the limit.
+	if ((op.type == LogicalOperatorType::LOGICAL_LIMIT || op.type == LogicalOperatorType::LOGICAL_TOP_N) &&
+	    DependsOnRuntimeCTE(op)) {
+		CollectTableOperators(*op.children[0], false);
 		return;
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
@@ -459,6 +502,7 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op, bool has_j
 	// visiting.
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_UNNEST:
 	case LogicalOperatorType::LOGICAL_UNION:
 	case LogicalOperatorType::LOGICAL_EXCEPT:
 	case LogicalOperatorType::LOGICAL_INTERSECT:
@@ -470,6 +514,16 @@ void TableOperatorManager::CollectTableOperators(LogicalOperator &op, bool has_j
 		break;
 	}
 	if (!contains_join_set_.count(&op)) {
+		if (has_join_above && op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+			auto &join = op.Cast<LogicalComparisonJoin>();
+			if ((join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT) &&
+			    OptimizerExecutionUnsafeReason(join, context)) {
+				// The join itself must execute at runtime. Its preserved input can
+				// still receive external predicates on its grouping or joining key.
+				CollectTableOperators(*join.children[join.join_type == JoinType::LEFT ? 0 : 1], true);
+				return;
+			}
+		}
 		// Maximal subtree without an inner equi-join, rooted at a non-
 		// transparent operator (FILTER, GET, CHUNK_GET, CROSS_PRODUCT, MARK
 		// JOIN, OUTER JOIN, …). Admit it.

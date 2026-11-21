@@ -69,9 +69,12 @@ private:
 
 	void AddDisjunctiveEdges(LogicalOperator &join);
 
+	void AddCTEReceiverEdges(LogicalComparisonJoin &join);
+
+	void AddRankPartitionEdge(LogicalOperator &source_input, const BoundColumnRefExpression &source_key,
+	                          LogicalOperator &target_input, const BoundColumnRefExpression &target_key);
 	void AddDomainEdge(LogicalOperator &source_input, const BoundColumnRefExpression &source_key,
 	                   LogicalOperator &target_input, const BoundColumnRefExpression &target_key, bool null_safe = false);
-	void AddCTEReceiverEdges(LogicalComparisonJoin &join);
 
 	bool AddUnionEdges(LogicalOperator &source_input, LogicalOperator &source, ColumnBinding source_key,
 	                   const BoundColumnRefExpression &source_expr, LogicalOperator &union_input,

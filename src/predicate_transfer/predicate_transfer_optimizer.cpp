@@ -280,7 +280,7 @@ static idx_t CountMonitorableBloomSources(const LogicalOperator &op, bool allow_
 //! This check deliberately runs before MaterializedCTELifter. Once lifting has
 //! started, an unsafe CTE definition may already have been copied or executed,
 //! so detecting it afterwards is too late.
-static const char *FindUnsupportedPlanFeature(const LogicalOperator &op, bool allow_parquet) {
+static const char *FindUnsupportedPlanFeature(const LogicalOperator &op, bool allow_parquet, bool runtime_unnest) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_INSERT:
 	case LogicalOperatorType::LOGICAL_DELETE:
@@ -294,7 +294,8 @@ static const char *FindUnsupportedPlanFeature(const LogicalOperator &op, bool al
 		// remain outside the safe domain. Parquet is read-only and exposes exact
 		// row-group metadata plus file_row_number, so the storage-aware sampler
 		// can execute a bounded scan without admitting arbitrary table functions.
-		if (!op.Cast<LogicalGet>().GetTable() && !(allow_parquet && IsReadOnlyParquetScan(op.Cast<LogicalGet>()))) {
+		if (!op.Cast<LogicalGet>().GetTable() && !(allow_parquet && IsReadOnlyParquetScan(op.Cast<LogicalGet>())) &&
+		    !(runtime_unnest && IsRuntimeUnnest(op))) {
 			return "non_catalog_table_function";
 		}
 		break;
@@ -302,7 +303,7 @@ static const char *FindUnsupportedPlanFeature(const LogicalOperator &op, bool al
 		break;
 	}
 	for (auto &child : op.children) {
-		if (auto reason = FindUnsupportedPlanFeature(*child, allow_parquet)) {
+		if (auto reason = FindUnsupportedPlanFeature(*child, allow_parquet, runtime_unnest)) {
 			return reason;
 		}
 	}
@@ -583,7 +584,8 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		return plan;
 	}
 
-	if (auto reason = FindUnsupportedPlanFeature(*plan, config.sampling.mode == RPTSamplingMode::INSTANT)) {
+	if (auto reason = FindUnsupportedPlanFeature(*plan, config.sampling.mode == RPTSamplingMode::INSTANT,
+	                                             !config.enable_materialized_cte_lifting)) {
 		log_skip(reason);
 		return plan;
 	}
@@ -598,7 +600,8 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		return plan;
 	}
 
-	PushLocalCTEPredicates(*plan);
+	CTEPredicates forwarded;
+	PushLocalCTEPredicates(*plan, forwarded);
 	plan = OptimizeScope(std::move(plan), log_skip);
 	if (!plan->HasSideEffects()) {
 		unordered_set<idx_t> empty_ctes;
@@ -609,17 +612,18 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 
 // Install the consumers' existing predicates before SSPT samples the producer.
 // Visit the use side first because a nested definition may reference an enclosing CTE.
-void PredicateTransferOptimizer::PushLocalCTEPredicates(LogicalOperator &op) {
+void PredicateTransferOptimizer::PushLocalCTEPredicates(LogicalOperator &op, CTEPredicates &forwarded) {
 	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
-		PushLocalCTEPredicates(*op.children[1]);
+		PushLocalCTEPredicates(*op.children[1], forwarded);
 		CTEPredicates predicates;
-		CollectCTEPredicates(*op.children[1], op.Cast<LogicalMaterializedCTE>().table_index, predicates);
-		PushCTEPredicates(op.children[0], predicates, config.log_transfer_steps);
-		PushLocalCTEPredicates(*op.children[0]);
+		CollectCTEPredicates(*op.children[1], op.Cast<LogicalMaterializedCTE>().table_index, predicates, &forwarded);
+		PruneDependentUnnestDemand(op.Cast<LogicalMaterializedCTE>(), predicates);
+		PushCTEPredicates(op.children[0], predicates, config.log_transfer_steps, {}, &forwarded);
+		PushLocalCTEPredicates(*op.children[0], forwarded);
 		return;
 	}
 	for (auto &child : op.children) {
-		PushLocalCTEPredicates(*child);
+		PushLocalCTEPredicates(*child, forwarded);
 	}
 }
 
