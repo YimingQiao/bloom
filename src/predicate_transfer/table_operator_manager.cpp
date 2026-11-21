@@ -1,3 +1,5 @@
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "predicate_transfer/join_graph/filter_target.hpp"
 #include "predicate_transfer/join_graph/key_column.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
@@ -17,6 +19,18 @@
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 
 namespace duckdb {
+
+bool TableOperatorManager::IsPrimaryKeyColumn(LogicalGet &get, ColumnBinding binding) {
+	auto table = get.GetTable();
+	auto col = binding.column_index.GetIndex();
+	if (!table || !table->IsDuckTable() || !table->GetPrimaryKey() || binding.table_index != get.table_index ||
+	    col >= get.GetColumnIds().size() || get.GetColumnIds()[col].IsVirtualColumn() ||
+	    get.GetColumnIds()[col].IsPushdownExtract()) {
+		return false;
+	}
+	auto keys = table->GetPrimaryKey()->Cast<UniqueConstraint>().GetLogicalIndexes(table->GetColumns());
+	return keys.size() == 1 && get.GetColumnIds()[col].GetPrimaryIndex() == keys[0].index;
+}
 
 const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientContext &context) {
 	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN ||

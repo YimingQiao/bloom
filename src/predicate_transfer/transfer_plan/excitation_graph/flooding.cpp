@@ -339,6 +339,20 @@ void ExcitationGraphManager::InitEstimator() {
 	estimator_ = make_uniq<SamplingCardinalityEstimator>(context, config.sampling);
 }
 
+bool ExcitationGraphManager::PreferOuterProbe(LogicalGet &get, idx_t first, idx_t second) const {
+	const auto dimension = get.table_index.index;
+	if (!executor_.IsMaterialized(get)) {
+		return false;
+	}
+	if (!state_.HasCardinality(dimension) || !state_.HasCardinality(first) || !state_.HasCardinality(second)) {
+		return false;
+	}
+	const auto keys = state_.Cardinality(dimension);
+	const auto first_rows = state_.Cardinality(first);
+	return keys > 0 && keys < ComputeBaseTableRows(get) && first_rows > keys &&
+	       state_.Cardinality(second) > keys + first_rows;
+}
+
 idx_t ExcitationGraphManager::ComputeBaseTableRows(const LogicalOperator &op) const {
 	// Walk through the operator tree to find the underlying LogicalGet.
 	const LogicalOperator *leaf = &op;
