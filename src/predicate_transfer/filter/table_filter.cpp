@@ -124,6 +124,10 @@ static FilterPropagateResult RPTFilterPrune(const FunctionStatisticsPruneInput &
 	if (data.key_columns.size() != 1) {
 		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 	}
+	if (auto prefix = dynamic_cast<DuckDBPrefixRangeFilterAdapter *>(data.filter.get())) {
+		PrefixRangeFunctionData native(&prefix->GetPrefixRangeFilter(), true, string(), data.types[0], 0.0f, 0);
+		return PrefixRangeScalarFun::FilterPrune({input.function, &native, input.child_stats});
+	}
 	auto stats = input.ChildStats(0);
 	return stats ? data.filter->CheckStatistics(*stats) : FilterPropagateResult::NO_PRUNING_POSSIBLE;
 }
