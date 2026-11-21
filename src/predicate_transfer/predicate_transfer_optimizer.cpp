@@ -385,13 +385,15 @@ static void PullUpTransferEmpties(unique_ptr<LogicalOperator> &op, unordered_set
 		}
 		break;
 	}
+	case LogicalOperatorType::LOGICAL_UNNEST:
 	case LogicalOperatorType::LOGICAL_TOP_N:
 	case LogicalOperatorType::LOGICAL_LIMIT:
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
 		break;
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
 		auto type = op->Cast<LogicalComparisonJoin>().join_type;
-		if (type == JoinType::RIGHT && op->children[1]->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
+		if (type == JoinType::RIGHT_SEMI ||
+		    (type == JoinType::RIGHT && op->children[1]->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT)) {
 			break;
 		}
 		if (type != JoinType::INNER && type != JoinType::SEMI && type != JoinType::LEFT) {
