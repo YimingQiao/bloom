@@ -19,13 +19,16 @@ public:
 	//! Single-pass optimizer: build transfer graph, run excitation, rewrite the query plan.
 	unique_ptr<LogicalOperator> Optimize(unique_ptr<LogicalOperator> plan);
 
-	string GetDebugInfo() const;
+	const string &GetDebugInfo() const {
+		return cached_debug_info;
+	}
 	Optimizer &GetOptimizer() {
 		return optimizer;
 	}
 
 private:
 	string cached_debug_info;
+	string FormatDebugInfo() const;
 	unique_ptr<LogicalOperator> OptimizeScope(unique_ptr<LogicalOperator> plan, const std::function<void(const char *)> &log_skip);
 	void PushLocalCTEPredicates(LogicalOperator &op, CTEPredicates &forwarded);
 

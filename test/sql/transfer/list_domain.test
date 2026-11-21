@@ -1,0 +1,71 @@
+# name: test/sql/transfer/list_domain.test
+# description: Filter outer product inputs before correlated list membership is decorrelated.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE demand_lists(id INT, members INT[]);
+
+statement ok
+INSERT INTO demand_lists VALUES (1,[1,NULL,1]),(2,[2,3]),(3,[]),(4,NULL);
+
+statement ok
+CREATE TABLE demand_keys AS SELECT i AS k,row_number() OVER (ORDER BY i) AS rank FROM range(1,10001) t(i);
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_list_domain.json';
+
+query II
+SELECT l.id,k.k FROM demand_lists l JOIN demand_keys k ON k.k = ANY(l.members)
+WHERE k.rank <= 2 ORDER BY l.id,k.k;
+----
+1	1
+2	2
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_extract(content, '"total_intermediate_rows": ([0-9]+)', 1)::BIGINT < 1000
+FROM read_text('{TEST_DIR}/bloom_list_domain.json');
+----
+true
+
+# Unknown remains observable when the membership marker itself is projected.
+query III
+SELECT l.id,k.k,k.k = ANY(l.members) FROM demand_lists l CROSS JOIN demand_keys k
+WHERE k.rank=2 ORDER BY l.id;
+----
+1	2	NULL
+2	2	true
+3	2	false
+4	2	false
+
+statement ok
+CREATE TABLE tagged_rows(id INTEGER, tags VARCHAR);
+
+statement ok
+INSERT INTO tagged_rows VALUES (1,'[a,b]'),(2,'[b]'),(3,'[]'),(4,NULL);
+
+query IT
+WITH ranked AS (SELECT tag,rank() OVER(ORDER BY tag) AS r FROM (VALUES ('a'),('b'),('c')) v(tag))
+SELECT p.id,k.tag FROM tagged_rows p JOIN ranked k
+ON k.tag=ANY(string_to_array(substring(p.tags,2,length(p.tags)-2),','))
+WHERE k.r<=2 ORDER BY p.id,k.tag;
+----
+1	a
+1	b
+2	b
+
+# Reducing the independent rank side keeps rank one. An invalid cast
+# in a correlated list is still evaluated for the retained pair.
+statement error
+WITH ranked AS (SELECT i,row_number() OVER (ORDER BY i) AS r FROM range(5) t(i))
+SELECT k.i FROM tagged_rows p JOIN ranked k ON k.i=ANY([CAST(p.tags AS BIGINT)])
+WHERE k.r<=1;
+----
+Conversion Error

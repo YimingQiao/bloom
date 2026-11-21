@@ -301,7 +301,7 @@ void BloomOptimizerExtension::Optimize(OptimizerExtensionInput &input, unique_pt
 	PredicateTransferOptimizer optimizer(input.optimizer, input.context, config);
 	plan = optimizer.Optimize(std::move(plan));
 	if (input.context.config.enable_profiler || config.log_transfer_steps) {
-		auto debug_info = optimizer.GetDebugInfo();
+		const auto &debug_info = optimizer.GetDebugInfo();
 		if (!debug_info.empty()) {
 			std::cerr << debug_info << '\n';
 		}

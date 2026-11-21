@@ -1,0 +1,102 @@
+# name: test/sql/transfer/grouped_outer_demand.test
+# description: CTE grouping keys may survive duplicate-producing outer joins when no aggregate is used.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE items(id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1,'a'), (1,'a'), (2,'b'), (3,'c');
+
+statement ok
+CREATE TABLE facts(id INTEGER, value INTEGER);
+
+statement ok
+INSERT INTO facts VALUES (1,10), (1,20), (2,NULL), (4,30);
+
+query IT
+WITH g AS MATERIALIZED (
+ SELECT i.id, i.name, count(DISTINCT f.value) AS n, sum(f.value) AS s
+ FROM items i LEFT JOIN facts f ON i.id=f.id LEFT JOIN facts b ON i.id=b.id GROUP BY i.id,i.name)
+SELECT id,name FROM g ORDER BY id;
+----
+1	a
+2	b
+3	c
+
+query II
+WITH g AS MATERIALIZED (
+ SELECT i.id, count(DISTINCT f.value) AS n FROM facts f RIGHT JOIN items i ON i.id=f.id GROUP BY i.id)
+SELECT id,n FROM g WHERE n>0 ORDER BY id;
+----
+1	2
+
+query II
+WITH g AS MATERIALIZED (
+ SELECT i.id, count(DISTINCT f.value) AS n FROM items i LEFT JOIN facts f ON i.id=f.id GROUP BY i.id)
+SELECT x.id,y.n FROM g x JOIN g y USING (id) ORDER BY x.id;
+----
+1	2
+2	0
+3	0
+
+query I
+WITH g AS MATERIALIZED (
+ SELECT f.value, count(DISTINCT i.name) AS n FROM items i LEFT JOIN facts f ON i.id=f.id GROUP BY f.value)
+SELECT value FROM g ORDER BY value NULLS LAST;
+----
+10
+20
+NULL
+
+# A local scan predicate can be combined with the NULL rejection of ordinary
+# inner equality. Null-safe equality and a preserved outer input retain NULLs.
+statement ok
+INSERT INTO items VALUES (NULL,'n');
+
+statement ok
+INSERT INTO facts VALUES (NULL,40);
+
+query I
+SELECT count(*) FROM items i JOIN facts f ON i.id=f.id WHERE f.value>=10;
+----
+4
+
+query I
+SELECT count(*) FROM items i JOIN facts f ON i.id IS NOT DISTINCT FROM f.id WHERE f.value>=10;
+----
+5
+
+query I
+SELECT count(*) FROM facts f LEFT JOIN items i ON i.id=f.id WHERE f.value>=10;
+----
+6
+
+# A skipped transfer may still be followed by native empty-result rewrites.
+# Profiling must only read the graph while its logical operators exist.
+statement ok
+CREATE TABLE debug_posts AS SELECT i::INTEGER id FROM range(20000) r(i);
+
+statement ok
+CREATE TABLE debug_history AS SELECT (i % 20000)::INTEGER id, i::INTEGER v FROM range(40000) r(i);
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_correlated_scalar_profile.json';
+
+query III
+WITH ranked AS (
+ SELECT p.id, row_number() OVER (ORDER BY p.id DESC) AS pos,
+        (SELECT count(DISTINCT h.v) FROM debug_history h WHERE h.id=p.id) AS n,
+        (SELECT sum(h.v) FROM debug_history h WHERE h.id=p.id) AS total
+ FROM debug_posts p)
+SELECT count(*), sum(n), sum(total) FROM ranked WHERE pos <= 2;
+----
+2	4	119994
+
+statement ok
+PRAGMA disable_profiling;

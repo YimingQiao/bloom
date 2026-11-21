@@ -1,0 +1,102 @@
+# name: test/sql/transfer/ordered_product.test
+# description: Keep local Top-N candidates for independent ordered product inputs.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE product_l AS SELECT i AS id, nullif(i%4,0) AS k FROM range(500) t(i);
+
+statement ok
+CREATE TABLE product_r AS SELECT i AS id, nullif(i%5,0) AS k FROM range(600) t(i);
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_ordered_product.json';
+
+query II
+SELECT l.id,r.id FROM product_l l CROSS JOIN product_r r ORDER BY l.k DESC NULLS FIRST,r.k ASC NULLS LAST,l.id DESC,r.id LIMIT 4 OFFSET 3;
+----
+496	16
+496	21
+496	26
+496	31
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_extract(content, '"total_intermediate_rows": ([0-9]+)', 1)::BIGINT < 10000 FROM read_text('{TEST_DIR}/bloom_ordered_product.json');
+----
+true
+
+# An expression that depends on both sides cannot rank either input in isolation.
+query II
+SELECT l.id,r.id FROM product_l l CROSS JOIN product_r r ORDER BY abs(l.id-r.id),l.id DESC,r.id LIMIT 2;
+----
+499	499
+498	498
+
+query I
+SELECT count(*) FROM (SELECT l.id FROM product_l l CROSS JOIN product_r r WHERE l.id < 0 ORDER BY l.id,r.id LIMIT 10 OFFSET 2) t;
+----
+0
+
+# All order keys come from the right. Rows with the same right key are peers.
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_one_sided_product.json';
+
+query I
+SELECT r.id FROM product_l l CROSS JOIN product_r r ORDER BY r.id DESC LIMIT 3 OFFSET 1;
+----
+599
+599
+599
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_extract(content, '"total_intermediate_rows": ([0-9]+)', 1)::BIGINT < 10000 FROM read_text('{TEST_DIR}/bloom_one_sided_product.json');
+----
+true
+
+# Fewer rows than the limit on the unordered side, with duplicate ranking keys.
+query II
+SELECT id,count(*) FROM (SELECT l.id FROM product_l l CROSS JOIN (VALUES (1),(1)) v(k) ORDER BY l.id LIMIT 4 OFFSET 1) t GROUP BY id ORDER BY id;
+----
+0	1
+1	2
+2	1
+
+# The preserved side supplies every ordering key, including on unmatched rows.
+query I
+SELECT l.id FROM product_l l LEFT JOIN product_r r ON (l.id % 2 = 0 OR r.id < 0)
+ORDER BY l.id DESC LIMIT 4 OFFSET 1;
+----
+498
+498
+498
+498
+
+query I
+SELECT r.id FROM product_l l RIGHT JOIN product_r r ON (r.id % 2 = 0 OR l.id < 0)
+ORDER BY r.id DESC LIMIT 3;
+----
+599
+598
+598
+
+# Ordering partly by the nullable side requires all candidates.
+query II
+SELECT l.id,r.id FROM product_l l LEFT JOIN product_r r ON (l.id+r.id=1000 OR r.id=0)
+ORDER BY r.id DESC,l.id LIMIT 3;
+----
+401	599
+402	598
+403	597

@@ -1,0 +1,165 @@
+# name: test/sql/transfer/grouped_order_bound.test
+# description: A bounded global rank may use qualifying groups on the preserved side of an outer join.
+# group: [transfer]
+
+require bloom
+
+statement ok
+ATTACH '{TEST_DIR}/bloom_group_order.db' AS ranked (ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE TABLE ranked.people(id INTEGER PRIMARY KEY, score INTEGER, active INTEGER);
+
+statement ok
+INSERT INTO ranked.people SELECT i, CASE WHEN i = 8191 THEN NULL ELSE i // 4 END, i % 5 FROM range(8192) r(i);
+
+statement ok
+CREATE TABLE ranked.children AS SELECT i % 5000 AS parent FROM range(10000) r(i);
+
+statement ok
+DETACH ranked;
+
+statement ok
+ATTACH '{TEST_DIR}/bloom_group_order.db' AS ranked (READ_ONLY);
+
+statement ok
+CREATE VIEW all_groups AS SELECT p.id, p.score, p.active, count(c.parent) AS children FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id GROUP BY p.id, p.score, p.active;
+
+statement ok
+CREATE VIEW active_groups AS SELECT p.id, p.score, count(c.parent) AS children FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id WHERE p.active=1 GROUP BY p.id, p.score;
+
+query III
+SELECT id, score, children FROM all_groups ORDER BY score DESC NULLS LAST, id LIMIT 3;
+----
+8188	2047	0
+8189	2047	0
+8190	2047	0
+
+query II
+WITH ranked_rows AS MATERIALIZED (SELECT *, rank() OVER (ORDER BY score DESC NULLS LAST) AS pos FROM active_groups)
+SELECT id,pos FROM ranked_rows WHERE pos<=3 ORDER BY pos;
+----
+8186	1
+8181	2
+8176	3
+
+query II
+WITH ranked_rows AS MATERIALIZED (SELECT *,row_number() OVER (ORDER BY score DESC NULLS LAST,id) AS pos FROM all_groups)
+SELECT (SELECT max(pos) FROM ranked_rows WHERE pos<=3),(SELECT count(*) FROM ranked_rows);
+----
+3	8192
+
+query II
+SELECT min(id),count(*) FROM (SELECT *,dense_rank() OVER (ORDER BY score DESC NULLS LAST) AS pos FROM all_groups) r WHERE pos<=2;
+----
+8184	7
+
+query I
+SELECT count(*) FROM (SELECT *,rank() OVER (PARTITION BY active ORDER BY score DESC NULLS LAST) AS pos FROM all_groups) r WHERE pos<=1;
+----
+5
+
+query II
+SELECT id, total FROM (SELECT *,row_number() OVER (ORDER BY score ASC NULLS LAST,id) AS pos,count(*) OVER () AS total FROM all_groups) r WHERE pos<=2 ORDER BY id;
+----
+0	8192
+1	8192
+
+query II
+SELECT id,children FROM all_groups ORDER BY score DESC NULLS FIRST,id LIMIT 1;
+----
+8191	0
+
+query II
+SELECT id,children FROM all_groups ORDER BY score ASC,id LIMIT 2 OFFSET 3;
+----
+3	2
+4	2
+
+query II
+WITH rare AS (SELECT p.id,p.score,count(*) AS n FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id WHERE p.id=1 GROUP BY p.id,p.score)
+SELECT id,n FROM rare ORDER BY score DESC LIMIT 3;
+----
+1	2
+
+# An enclosing join cannot change which row survives the inner limit.
+query I
+WITH candidates AS MATERIALIZED (SELECT * FROM ranked.people WHERE id<10), winner AS MATERIALIZED (SELECT c.id FROM candidates c JOIN ranked.children a ON a.parent=c.id ORDER BY c.id DESC LIMIT 1)
+SELECT count(*) FROM winner JOIN ranked.children b ON b.parent=winner.id AND b.parent<5;
+----
+0
+
+# Distinct groups with the same stored PK form one ranking partition. The
+# outer top N orders a value of that same tuple. Either IN member may win.
+query II
+WITH g AS (
+ SELECT p.id,p.score,c.parent,count(*) AS n FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id
+ WHERE p.active IN (1,3) GROUP BY p.id,p.score,c.parent),
+ r AS MATERIALIZED (SELECT *,row_number() OVER (PARTITION BY id ORDER BY n DESC) AS pos FROM g)
+SELECT r.id,r.score FROM r LEFT JOIN ranked.children c ON c.parent=r.id WHERE pos=1 ORDER BY r.score DESC,r.id LIMIT 3;
+----
+8188	2047
+8186	2046
+8181	2045
+
+# A second consumer needs all partitions, even if another consumer asks for just three.
+query II
+WITH g AS (
+ SELECT p.id,p.score,count(c.parent) AS n FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id GROUP BY p.id,p.score),
+ r AS MATERIALIZED (SELECT *,row_number() OVER (PARTITION BY id ORDER BY n DESC) AS pos FROM g),
+ t AS (SELECT id FROM r WHERE pos=1 ORDER BY score DESC NULLS LAST,id LIMIT 3)
+SELECT (SELECT min(id) FROM t),(SELECT count(*) FROM r);
+----
+8188	8192
+
+# An inner join after ranking can reject the witness rows in the best row group.
+query I
+WITH g AS (SELECT p.id,p.score,count(c.parent) AS n FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id GROUP BY p.id,p.score),
+ r AS (SELECT *,row_number() OVER (PARTITION BY id ORDER BY n DESC) AS pos FROM g)
+SELECT r.id FROM r JOIN (VALUES (0),(1),(2)) allowed(id) ON r.id=allowed.id WHERE pos=1 ORDER BY score DESC,r.id LIMIT 2;
+----
+0
+1
+
+# A partition expression other than the grouping PK cannot justify narrowing
+# the rows ranked within it.
+query I
+WITH g AS (SELECT p.id,p.score,count(c.parent) AS n FROM ranked.people p LEFT JOIN ranked.children c ON c.parent=p.id GROUP BY p.id,p.score),
+ r AS (SELECT *,row_number() OVER (PARTITION BY id%2 ORDER BY id) AS pos FROM g)
+SELECT id FROM r WHERE pos=1 ORDER BY score DESC,id LIMIT 1;
+----
+0
+
+# Independent DISTINCT inputs can multiply the preserved rows before grouping.
+# A bound on their common source is optional for an exclusive consumer.
+query III
+WITH g AS MATERIALIZED (
+ SELECT p.id,p.score,count(DISTINCT a.parent) AS ca,count(DISTINCT b.parent) AS cb
+ FROM ranked.people p LEFT JOIN ranked.children a ON a.parent=p.id
+ LEFT JOIN ranked.children b ON b.parent=p.id GROUP BY p.id,p.score
+)
+SELECT id,ca,cb FROM g ORDER BY score DESC NULLS LAST,id LIMIT 3;
+----
+8188	0	0
+8189	0	0
+8190	0	0
+
+# Placing the same bound on a shared producer would drop other consumers' rows.
+query II
+WITH g AS MATERIALIZED (
+ SELECT p.id,p.score,count(DISTINCT a.parent) AS ca,count(DISTINCT b.parent) AS cb
+ FROM ranked.people p LEFT JOIN ranked.children a ON a.parent=p.id
+ LEFT JOIN ranked.children b ON b.parent=p.id GROUP BY p.id,p.score
+), t AS (SELECT id,ca,cb FROM g ORDER BY score DESC NULLS LAST,id LIMIT 3)
+SELECT (SELECT sum(id+ca+cb) FROM t),(SELECT sum(ca+cb) FROM g);
+----
+24567	10000
+
+statement ok
+DROP VIEW active_groups;
+
+statement ok
+DROP VIEW all_groups;
+
+statement ok
+DETACH ranked;

@@ -1,0 +1,59 @@
+# name: test/sql/transfer/preserved_membership_filter.test
+# description: Preserve left rows, NULLs and duplicate matches when filtering before a correlated IN join.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE lhs(k INTEGER, grp INTEGER);
+
+statement ok
+INSERT INTO lhs VALUES (1,0), (2,0), (3,1), (4,1), (5,1);
+
+statement ok
+CREATE TABLE rhs(k INTEGER);
+
+statement ok
+INSERT INTO rhs VALUES (10),(20);
+
+statement ok
+CREATE TABLE allowed(k INTEGER, target INTEGER);
+
+statement ok
+INSERT INTO allowed VALUES (1,1),(1,1),(2,NULL),(3,3),(4,8),(5,5);
+
+query III
+WITH ranked AS (
+    SELECT k, row_number() OVER (PARTITION BY grp ORDER BY k) AS rn FROM lhs
+)
+SELECT l.k, l.rn, r.k
+FROM ranked l LEFT JOIN rhs r ON l.k IN (SELECT target FROM allowed WHERE k=l.k)
+WHERE l.rn <= 2
+ORDER BY l.k,r.k;
+----
+1	1	10
+1	1	20
+2	2	NULL
+3	1	10
+3	1	20
+4	2	NULL
+
+# A right-side predicate must still remove unmatched left rows.
+query II
+SELECT l.k,r.k FROM lhs l LEFT JOIN rhs r ON l.k IN (SELECT target FROM allowed WHERE k=l.k)
+WHERE r.k=10 ORDER BY l.k;
+----
+1	10
+3	10
+5	10
+
+statement ok
+DELETE FROM rhs;
+
+query II
+SELECT l.k,r.k FROM lhs l LEFT JOIN rhs r ON l.k IN (SELECT target FROM allowed WHERE k=l.k)
+WHERE l.k < 4 ORDER BY l.k;
+----
+1	NULL
+2	NULL
+3	NULL

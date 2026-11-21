@@ -632,7 +632,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::OptimizeScope(unique_ptr
 	}
 
 	if (ClientConfig::GetConfig(optimizer.context).enable_profiler || config.log_transfer_steps) {
-		cached_debug_info = GetDebugInfo();
+		cached_debug_info = FormatDebugInfo();
 	}
 
 	plan = RewriteQueryPlan(std::move(plan));
@@ -643,10 +643,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::OptimizeScope(unique_ptr
 	return plan;
 }
 
-string PredicateTransferOptimizer::GetDebugInfo() const {
-	if (!cached_debug_info.empty()) {
-		return cached_debug_info;
-	}
+string PredicateTransferOptimizer::FormatDebugInfo() const {
 	if (graph_manager->table_operator_manager.GetAllTableOperators().empty()) {
 		return "";
 	}

@@ -1,0 +1,89 @@
+# name: test/sql/transfer/filtered_count_key.test
+# description: Filtered distinct counts retain empty groups and predicate exceptions
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE counts(g INTEGER, k INTEGER, keep BOOLEAN);
+
+statement ok
+INSERT INTO counts VALUES (1,4,true),(1,4,true),(1,7,false),(1,9,NULL),(2,NULL,true),(2,NULL,true),(3,3,false),(4,4,NULL);
+
+query II
+SELECT g, count(DISTINCT k) FILTER (WHERE keep) FROM counts GROUP BY g ORDER BY g;
+----
+1	1
+2	0
+3	0
+4	0
+
+statement ok
+PREPARE filtered AS SELECT g, count(DISTINCT k) FILTER (WHERE keep) FROM counts WHERE g>=? GROUP BY g ORDER BY g;
+
+query II
+EXECUTE filtered(2);
+----
+2	0
+3	0
+4	0
+
+statement error
+SELECT g, count(DISTINCT k) FILTER (WHERE CASE WHEN g=2 THEN error('bad filter')::BOOLEAN ELSE keep END) FROM counts GROUP BY g;
+----
+bad filter
+
+query III
+SELECT g, count(DISTINCT k) FILTER (WHERE keep), count(*) FROM counts GROUP BY g ORDER BY g;
+----
+1	1	4
+2	0	2
+3	0	1
+4	0	1
+
+query IT
+SELECT g, list(DISTINCT k) FILTER (WHERE keep) FROM counts GROUP BY g ORDER BY g;
+----
+1	[4]
+2	[NULL]
+3	NULL
+4	NULL
+
+# An optional primary key is unique across a join only if the opposite
+# input cannot match it more than once. Empty outer groups still count zero.
+statement ok
+CREATE TABLE parents(id INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO parents VALUES (1),(2),(3);
+
+statement ok
+CREATE TABLE events(id INTEGER PRIMARY KEY, parent INTEGER);
+
+statement ok
+INSERT INTO events VALUES (10,1),(20,1),(30,2);
+
+query III
+SELECT p.id,count(DISTINCT e.id),count(DISTINCT p.id)
+FROM parents p LEFT JOIN events e ON p.id=e.parent GROUP BY p.id ORDER BY p.id;
+----
+1	2	1
+2	1	1
+3	0	1
+
+query II
+SELECT count(DISTINCT e.id),count(DISTINCT e.id) FILTER (WHERE p.id<3)
+FROM events e RIGHT JOIN parents p ON e.parent=p.id;
+----
+3	3
+
+statement ok
+CREATE TABLE duplicates(id INTEGER, n INTEGER, PRIMARY KEY(id,n));
+
+statement ok
+INSERT INTO duplicates VALUES (1,1),(1,2),(2,3);
+
+query II
+SELECT count(DISTINCT e.id),count(e.id) FROM events e JOIN duplicates d ON e.parent=d.id;
+----
+3	5

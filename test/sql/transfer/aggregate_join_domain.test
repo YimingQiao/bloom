@@ -1,0 +1,123 @@
+# name: test/sql/transfer/aggregate_join_domain.test
+# description: DISTINCT count bounds and ranked self-join partitions preserve duplicate, NULL and outer-join semantics.
+# group: [transfer]
+
+require bloom
+
+statement ok
+ATTACH '{TEST_DIR}/bloom_aggregate_domains.db' AS aggregate_data;
+
+statement ok
+CREATE TABLE aggregate_data.events(id INTEGER PRIMARY KEY, owner INTEGER, stamp INTEGER);
+
+statement ok
+INSERT INTO aggregate_data.events VALUES (1,10,5),(2,10,7),(3,20,9),(4,NULL,11),(5,NULL,10);
+
+statement ok
+CREATE TABLE aggregate_data.seeds(id INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO aggregate_data.seeds VALUES (10),(20);
+
+statement ok
+DETACH aggregate_data;
+
+statement ok
+ATTACH '{TEST_DIR}/bloom_aggregate_domains.db' AS aggregate_data (READ_ONLY);
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_count_key_domain.json';
+
+query I
+WITH counts AS MATERIALIZED (
+  SELECT e.owner,count(DISTINCT e.id) AS n FROM aggregate_data.events e CROSS JOIN range(4) r(i) GROUP BY e.owner)
+SELECT count(*) FROM counts JOIN aggregate_data.seeds s ON n=s.id;
+----
+0
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT contains(content, '"type": "EMPTY_RESULT"') AND NOT contains(content, 'aggregate_data.main.seeds') FROM read_text('{TEST_DIR}/bloom_count_key_domain.json');
+----
+true
+
+query II
+WITH counts AS (
+  SELECT e.owner,count(DISTINCT e.id) AS n FROM aggregate_data.events e CROSS JOIN range(4) r(i) GROUP BY e.owner)
+SELECT e.id,e.owner FROM counts JOIN aggregate_data.events e ON counts.n=e.id ORDER BY e.id;
+----
+1	10
+2	10
+2	10
+
+query II
+WITH counts AS (SELECT count(e.id) AS n FROM aggregate_data.events e CROSS JOIN range(2) r(i))
+SELECT s.id,n FROM counts RIGHT JOIN aggregate_data.seeds s ON n=s.id ORDER BY s.id;
+----
+10	10
+20	NULL
+
+query II
+WITH counts AS (SELECT count(DISTINCT id) AS n FROM aggregate_data.events)
+SELECT s.id,n FROM aggregate_data.seeds s LEFT JOIN counts ON n=s.id ORDER BY s.id;
+----
+10	NULL
+20	NULL
+
+# The winner is computed over its entire owner partition.
+query I
+WITH winners AS (SELECT arg_max(id,stamp) AS chosen FROM aggregate_data.events GROUP BY owner)
+SELECT count(*) FROM aggregate_data.events e JOIN aggregate_data.seeds s ON s.id=e.owner JOIN winners w ON w.chosen=e.id WHERE e.id=1;
+----
+0
+
+query I
+WITH winners AS (SELECT arg_max(id,stamp) AS chosen FROM aggregate_data.events GROUP BY owner)
+SELECT e.id FROM aggregate_data.events e JOIN aggregate_data.seeds s ON s.id=e.owner JOIN winners w ON w.chosen=e.id ORDER BY e.id;
+----
+2
+3
+
+# Both aliases can match on the PK even though their partition key is NULL.
+query II
+WITH winners AS (SELECT arg_max(id,stamp) AS chosen FROM aggregate_data.events GROUP BY owner)
+SELECT e.id,e.owner FROM aggregate_data.events e LEFT JOIN aggregate_data.seeds s ON s.id=e.owner JOIN winners w ON w.chosen=e.id ORDER BY e.id;
+----
+2	10
+3	20
+4	NULL
+
+statement ok
+DETACH aggregate_data;
+
+# The rank reads the preserved keys. Merely forwarding an aggregate through
+# two projections does not make its duplicate-producing joins necessary.
+query II
+WITH grouped AS MATERIALIZED (
+  SELECT d.i,count(DISTINCT r.j) AS n FROM range(4) d(i)
+  LEFT JOIN range(6) r(j) ON r.j%3=d.i GROUP BY d.i
+), forwarded AS MATERIALIZED (
+  SELECT i,n AS forwarded_n,ntile(2) OVER (ORDER BY i) AS bucket FROM grouped
+)
+SELECT i,bucket FROM forwarded ORDER BY i;
+----
+0	1
+1	1
+2	2
+3	2
+
+query II
+WITH grouped AS MATERIALIZED (
+  SELECT d.i,count(DISTINCT r.j) AS n FROM range(4) d(i)
+  LEFT JOIN range(6) r(j) ON r.j%3=d.i GROUP BY d.i
+), forwarded AS MATERIALIZED (
+  SELECT i,n AS forwarded_n,ntile(2) OVER (ORDER BY i) AS bucket FROM grouped
+)
+SELECT i,bucket FROM forwarded WHERE forwarded_n=0;
+----
+3	2
