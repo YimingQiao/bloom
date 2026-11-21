@@ -369,7 +369,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("bloom_log_transfer_steps", "Log the transfer plan to stderr for debugging",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_LOG_TRANSFER_STEPS", false)));
 	config.AddExtensionOption("bloom_activate_small_tables",
-	                          "Initially activate connected base scans up to half the geometric mean base scan size",
+	                          "Initially activate connected base scans with at most 2048 rows and at most half the geometric mean base scan size",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption(
 	    "bloom_excitation_threshold", "Re-excite below this fraction of the preceding cardinality", LogicalType::DOUBLE,

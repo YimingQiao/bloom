@@ -498,7 +498,7 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 			}
 		}
 		if (scan_count > 1) {
-			small_table_cutoff = std::exp(log_sum / scan_count) / 2;
+			small_table_cutoff = std::min(2048.0, std::exp(log_sum / scan_count) / 2);
 		}
 	}
 
