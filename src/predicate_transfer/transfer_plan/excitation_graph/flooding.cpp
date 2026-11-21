@@ -145,7 +145,30 @@ void ExcitationGraphManager::EstimateFilterMemory(idx_t rows, const vector<share
 	vector<vector<ColumnBinding>> spec_bindings;
 	vector<vector<LogicalType>> spec_types;
 	vector<bool> spec_tracks_exact_domain;
+	auto reserve_spec = [&](vector<ColumnBinding> sorted_bindings, vector<LogicalType> sorted_types,
+	                        bool track_exact_domain) {
+		idx_t existing = DConstants::INVALID_INDEX;
+		for (idx_t spec_idx = 0; spec_idx < spec_bindings.size(); spec_idx++) {
+			if (spec_bindings[spec_idx] == sorted_bindings && spec_types[spec_idx] == sorted_types) {
+				existing = spec_idx;
+				break;
+			}
+		}
+		if (existing != DConstants::INVALID_INDEX) {
+			spec_tracks_exact_domain[existing] = spec_tracks_exact_domain[existing] || track_exact_domain;
+			return;
+		}
+		spec_bindings.push_back(std::move(sorted_bindings));
+		spec_types.push_back(std::move(sorted_types));
+		spec_tracks_exact_domain.push_back(track_exact_domain);
+	};
 	for (auto &edge : edges) {
+		if (edge->disjunction) {
+			for (idx_t i = 0; i < edge->source_columns.size(); ++i) {
+				reserve_spec({edge->source_columns[i]}, {edge->return_types[i]}, false);
+			}
+			continue;
+		}
 		vector<idx_t> order(edge->source_columns.size());
 		std::iota(order.begin(), order.end(), idx_t {0});
 		std::sort(order.begin(), order.end(), [&](idx_t left_idx, idx_t right_idx) {
@@ -169,20 +192,7 @@ void ExcitationGraphManager::EstimateFilterMemory(idx_t rows, const vector<share
 		bool track_exact_domain = config.excitation_mode == RPTExcitationMode::JOIN_KEY_NDV &&
 		                          sorted_bindings.size() == 1 && edge->dest_columns.size() == 1 &&
 		                          equality_domains_.Tracks(sorted_bindings.front(), edge->dest_columns.front());
-		idx_t existing = DConstants::INVALID_INDEX;
-		for (idx_t spec_idx = 0; spec_idx < spec_bindings.size(); spec_idx++) {
-			if (spec_bindings[spec_idx] == sorted_bindings && spec_types[spec_idx] == sorted_types) {
-				existing = spec_idx;
-				break;
-			}
-		}
-		if (existing != DConstants::INVALID_INDEX) {
-			spec_tracks_exact_domain[existing] = spec_tracks_exact_domain[existing] || track_exact_domain;
-			continue;
-		}
-		spec_bindings.push_back(std::move(sorted_bindings));
-		spec_types.push_back(std::move(sorted_types));
-		spec_tracks_exact_domain.push_back(track_exact_domain);
+		reserve_spec(std::move(sorted_bindings),std::move(sorted_types),track_exact_domain);
 	}
 
 	auto thread_count = MaxValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads(), 1);
@@ -451,6 +461,7 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 shared_ptr<GraphEdge> ExcitationGraphManager::MakeBloomFilterEdge(idx_t source_id, idx_t dest_id,
                                                                   const EdgeInfo &edge) const {
 	auto bf_edge = make_shared_ptr<GraphEdge>(source_id, dest_id);
+	bf_edge->disjunction = edge.disjunctive ? &edge : nullptr;
 	bf_edge->return_types = edge.return_types;
 
 	// Because EdgeInfo in neighbor_matrix is symmetrically flipped,
@@ -496,7 +507,16 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::CollectOutgoingEdges(idx_t
 			if (edge.protect_right) {
 				continue;
 			}
-			if (!state_.Lineage().EdgeCarriesNewInfo(edge)) {
+			if (edge.disjunctive) {
+				auto previous = cascade_filters_.find(neighbor_id);
+				auto source = state_.Lineage().MakeSnapshot(edge.left_bindings);
+				if (previous != cascade_filters_.end() &&
+				    std::any_of(previous->second.begin(), previous->second.end(), [&](const CascadeFilter &cf) {
+					    return cf.disjunction == &edge && cf.lineage.expression == source.expression;
+				    })) {
+					continue;
+				}
+			} else if (!state_.Lineage().EdgeCarriesNewInfo(edge)) {
 				continue;
 			}
 			result.push_back(MakeBloomFilterEdge(table_id, neighbor_id, edge));

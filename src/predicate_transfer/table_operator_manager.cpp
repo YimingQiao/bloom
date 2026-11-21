@@ -6,6 +6,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -258,7 +259,12 @@ void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
 // In pass 2 they fall into the "no inner equi-join below" branch and get
 // admitted as a single table operator each.
 
-bool TableOperatorManager::IsInnerEquiJoin(const LogicalOperator &op) {
+bool TableOperatorManager::HasTransferCondition(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+		auto &join = op.Cast<LogicalAnyJoin>();
+		return (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT) &&
+		       join.condition->GetExpressionType() == ExpressionType::CONJUNCTION_OR;
+	}
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
 		return false;
 	}
@@ -346,7 +352,7 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 	// operator. Its individual consumers remain SSPT receivers even when
 	// the join uses null-safe group-key equality.
 	bool subtree_has_boundary = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && DependsOnRuntimeCTE(op);
-	if (IsInnerEquiJoin(op)) {
+	if (HasTransferCondition(op)) {
 		join_operators.push_back(op);
 		subtree_has_boundary = true;
 	}

@@ -42,6 +42,7 @@ public:
 	LogicalOperator &right_table;
 	vector<ColumnBinding> right_bindings;
 
+	bool disjunctive = false;
 	bool protect_left = false;
 	bool protect_right = false;
 
@@ -57,11 +58,12 @@ public:
 	}
 
 	bool operator==(const EdgeInfo &e) const {
-		return return_types == e.return_types && left_bindings == e.left_bindings && right_bindings == e.right_bindings;
+		return disjunctive == e.disjunctive && return_types == e.return_types && left_bindings == e.left_bindings && right_bindings == e.right_bindings;
 	}
 
 	EdgeInfo Flip() const {
 		EdgeInfo flipped(return_types, right_table, right_bindings, left_table, left_bindings);
+		flipped.disjunctive = disjunctive;
 		flipped.protect_left = protect_right;
 		flipped.protect_right = protect_left;
 		return flipped;

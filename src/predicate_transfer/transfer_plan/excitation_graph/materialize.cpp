@@ -247,6 +247,74 @@ void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id,
 	estimator_->Forget(*op);
 }
 
+// Each term tests one source domain against one receiver column. Combining the
+// row selections here gives sampling, materialization and execution the same OR.
+class DisjunctiveTransferFilter final : public RPTFilter {
+public:
+	struct Term {
+		shared_ptr<RPTFilter> filter;
+		idx_t column;
+	};
+	explicit DisjunctiveTransferFilter(vector<Term> terms) : terms(std::move(terms)) {
+		SetValid();
+	}
+	int Lookup(DataChunk &chunk, const vector<idx_t> &columns, Vector &result, size_t &count) const override {
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		auto flags = FlatVector::GetDataMutable<bool>(result);
+		FlatVector::ValidityMutable(result).SetAllValid(chunk.size());
+		std::fill(flags, flags + chunk.size(), false);
+		SelectionVector hits(chunk.size());
+		count = 0;
+		for (auto &term : terms) {
+			size_t n = 0;
+			term.filter->Lookup(chunk, {columns[term.column]}, hits, n);
+			for (idx_t i = 0; i < n; ++i) {
+				auto row = hits.get_index(i);
+				count += !flags[row];
+				flags[row] = true;
+			}
+			if (count == chunk.size()) {
+				break;
+			}
+		}
+		return NumericCast<int>(chunk.size());
+	}
+	int Lookup(DataChunk &chunk, const vector<idx_t> &columns, SelectionVector &result, size_t &count) const override {
+		Vector matches(LogicalType::BOOLEAN, chunk.size());
+		Lookup(chunk, columns, matches, count);
+		auto flags = FlatVector::GetData<bool>(matches);
+		idx_t n = 0;
+		for (idx_t row = 0; row < chunk.size(); ++row) {
+			if (flags[row]) {
+				result.set_index(n++, row);
+			}
+		}
+		return NumericCast<int>(chunk.size());
+	}
+	void Insert(DataChunk &, const vector<idx_t> &) override {
+		throw InternalException("Cannot insert into a finalized disjunctive filter");
+	}
+	size_t Hash() const override {
+		return std::hash<const void *>()(this);
+	}
+	idx_t MemoryUsage() const override {
+		idx_t bytes = sizeof(*this) + terms.size() * sizeof(Term);
+		for (idx_t i = 0; i < terms.size(); ++i) {
+			if (std::none_of(terms.begin(), terms.begin() + i,
+			                 [&](const Term &t) { return t.filter == terms[i].filter; })) {
+				bytes += terms[i].filter->MemoryUsage();
+			}
+		}
+		return bytes;
+	}
+	string ToString() const override {
+		return "OR";
+	}
+
+private:
+	vector<Term> terms;
+};
+
 vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t source_table_id,
                                                                      const vector<shared_ptr<GraphEdge>> &edges) {
 	struct PreparedActivation {
@@ -258,17 +326,45 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 		shared_ptr<RPTFilter> filter;
 		idx_t build_index = DConstants::INVALID_INDEX;
 		bool cache_hit = false;
+		vector<idx_t> branch_builds;
+		vector<idx_t> branch_columns;
 	};
 
 	vector<PreparedActivation> prepared;
 	prepared.reserve(edges.size());
 	vector<TransferExecutor::FilterBuildSpec> build_specs;
 
+	auto request_build = [&](const vector<ColumnBinding> &keys, const vector<LogicalType> &types, bool track_domain) {
+		for (idx_t i = 0; i < build_specs.size(); ++i) {
+			if (build_specs[i].key_bindings == keys && build_specs[i].key_types == types) {
+				build_specs[i].track_exact_domain |= track_domain;
+				return i;
+			}
+		}
+		build_specs.push_back({keys, types, track_domain});
+		return build_specs.size() - 1;
+	};
 	for (auto &edge : edges) {
 		D_ASSERT(!edge->source_columns.empty());
 		D_ASSERT(edge->source_columns.size() == edge->dest_columns.size());
 		PreparedActivation activation;
 		activation.edge = edge;
+		if (edge->disjunction) {
+			for (idx_t i = 0; i < edge->source_columns.size(); ++i) {
+				activation.branch_builds.push_back(
+				    request_build({edge->source_columns[i]}, {edge->return_types[i]}, false));
+				auto &cols = activation.sorted_dst;
+				auto it = std::find(cols.begin(), cols.end(), edge->dest_columns[i]);
+				activation.branch_columns.push_back(it - cols.begin());
+				if (it == cols.end()) {
+					cols.push_back(edge->dest_columns[i]);
+				}
+			}
+			activation.sorted_src = edge->source_columns;
+			activation.snapshot = state_.Lineage().MakeSnapshot(activation.sorted_src);
+			prepared.push_back(std::move(activation));
+			continue;
+		}
 		vector<idx_t> order(edge->source_columns.size());
 		std::iota(order.begin(), order.end(), idx_t {0});
 		std::sort(order.begin(), order.end(), [&](idx_t a, idx_t b) {
@@ -292,18 +388,7 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 			activation.cache_hit = activation.filter != nullptr;
 		}
 		if (!activation.filter) {
-			for (idx_t existing = 0; existing < build_specs.size(); existing++) {
-				if (build_specs[existing].key_bindings == activation.sorted_src &&
-				    build_specs[existing].key_types == activation.sorted_types) {
-					activation.build_index = existing;
-					build_specs[existing].track_exact_domain |= track_exact_domain;
-					break;
-				}
-			}
-			if (activation.build_index == DConstants::INVALID_INDEX) {
-				activation.build_index = build_specs.size();
-				build_specs.push_back({activation.sorted_src, activation.sorted_types, track_exact_domain});
-			}
+			activation.build_index = request_build(activation.sorted_src, activation.sorted_types, track_exact_domain);
 		}
 		prepared.push_back(std::move(activation));
 	}
@@ -319,6 +404,20 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 
 	vector<shared_ptr<GraphEdge>> effective;
 	for (auto &activation : prepared) {
+		if (activation.edge->disjunction) {
+			vector<DisjunctiveTransferFilter::Term> terms;
+			for (idx_t i = 0; i < activation.branch_builds.size(); ++i) {
+				auto b = activation.branch_builds[i];
+				if (b >= built_filters.size() || !built_filters[b]) {
+					break;
+				}
+				terms.push_back({built_filters[b], activation.branch_columns[i]});
+			}
+			if (terms.size() != activation.branch_builds.size()) {
+				continue;
+			}
+			activation.filter = make_shared_ptr<DisjunctiveTransferFilter>(std::move(terms));
+		}
 		if (!activation.filter && activation.build_index < built_filters.size()) {
 			activation.filter = built_filters[activation.build_index];
 			if (activation.filter && config.enable_filter_cache) {
@@ -415,11 +514,14 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 			          << " cache=" << (activation.cache_hit ? "hit" : "miss") << '\n';
 		}
 
-		auto filter_identity = activation.snapshot.StableHash();
+		auto filter_identity = activation.edge->disjunction ? activation.filter->Hash() : activation.snapshot.StableHash();
 		CascadeFilter cf;
+		cf.disjunction = activation.edge->disjunction;
 		cf.bindings = activation.sorted_dst;
 		cf.filter = activation.filter;
-		if (activation.filter->IsExact()) {
+		if (cf.disjunction) {
+			cf.acceptance = state_.Lineage().NewPredicate(cf.bindings);
+		} else if (activation.filter->IsExact()) {
 			cf.acceptance = activation.snapshot;
 		} else {
 			auto found = acceptance_lineage_.find(activation.filter.get());

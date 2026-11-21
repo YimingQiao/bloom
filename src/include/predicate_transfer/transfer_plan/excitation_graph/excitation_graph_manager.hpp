@@ -111,6 +111,7 @@ private:
 		LineageTracker::Snapshot lineage;    // immutable result lineage
 		LineageTracker::Snapshot acceptance; // actual predicate, including Bloom false positives
 		bool lineage_recorded = false;
+		const EdgeInfo *disjunction = nullptr;
 	};
 
 	ExcitationWorkingSet state_;

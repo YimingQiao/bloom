@@ -13,6 +13,8 @@
 
 namespace duckdb {
 
+class EdgeInfo;
+
 struct FilterPlan {
 	vector<ColumnBinding> build;
 	vector<ColumnBinding> apply;
@@ -39,6 +41,7 @@ public:
 	idx_t source;
 	idx_t destination;
 
+	const EdgeInfo *disjunction = nullptr;
 	vector<ColumnBinding> source_columns;
 	vector<ColumnBinding> dest_columns;
 	vector<LogicalType> return_types;

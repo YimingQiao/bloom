@@ -13,6 +13,9 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 
+#include "duckdb/planner/operator/logical_any_join.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+
 #include <queue>
 
 namespace duckdb {
@@ -157,6 +160,12 @@ bool BaseGraphManager::Build(LogicalOperator &plan, const char *&skip_reason, bo
 		return false;
 	}
 	DiscoverEdges();
+	// OR arms cannot seed equality closure or be bundled as a composite key.
+	for (auto &entry : joins) {
+		if (entry.get().type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+			AddDisjunctiveEdges(entry.get());
+		}
+	}
 	if (neighbor_matrix.empty()) {
 		return false;
 	}
@@ -285,6 +294,104 @@ static bool IsHashEndpoint(const predicate_transfer_graph::FilterTarget &target,
 	}
 	auto value = target.Value(type);
 	return value && value->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+}
+
+// An equality conjunct is necessary for its entire OR arm. Residual terms
+// stay in the join and are evaluated there with their original semantics.
+static const Expression *FindJoinEquality(const Expression &expr, const vector<ColumnBinding> &left,
+                                          const vector<ColumnBinding> &right) {
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (auto equality = FindJoinEquality(*child, left, right)) {
+				return equality;
+			}
+		}
+		return nullptr;
+	}
+	if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
+		return nullptr;
+	}
+	auto &eq = expr.Cast<BoundFunctionExpression>();
+	auto &a = BoundComparisonExpression::Left(eq), &b = BoundComparisonExpression::Right(eq);
+	if (a.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	    b.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF || !a.GetReturnType().IsIntegral() ||
+	    a.GetReturnType() != b.GetReturnType()) {
+		return nullptr;
+	}
+	auto &x = a.Cast<BoundColumnRefExpression>(), &y = b.Cast<BoundColumnRefExpression>();
+	auto in = [](const vector<ColumnBinding> &cols, ColumnBinding col) {
+		return std::find(cols.begin(), cols.end(), col) != cols.end();
+	};
+	return !x.Depth() && !y.Depth() &&
+	               ((in(left, x.Binding()) && in(right, y.Binding())) ||
+	                (in(left, y.Binding()) && in(right, x.Binding())))
+	           ? &expr
+	           : nullptr;
+}
+
+void BaseGraphManager::AddDisjunctiveEdges(LogicalOperator &op) {
+	auto &join = op.Cast<LogicalAnyJoin>();
+	auto &arms = join.condition->Cast<BoundConjunctionExpression>().GetChildren();
+	for (idx_t side = 0; side < 2; ++side) {
+		if ((side == 0 && join.join_type == JoinType::RIGHT) || (side == 1 && join.join_type == JoinType::LEFT)) {
+			continue;
+		}
+		auto &source = *op.children[side];
+		auto &dest = *op.children[1 - side];
+		auto source_cols = source.GetColumnBindings();
+		auto dest_cols = dest.GetColumnBindings();
+		vector<ColumnBinding> builds, probes;
+		vector<LogicalType> types;
+		LogicalOperator *sender = nullptr, *receiver = nullptr;
+		for (auto &arm : arms) {
+			auto *equality = FindJoinEquality(*arm, source_cols, dest_cols);
+			if (!equality) {
+				break;
+			}
+			auto &eq = equality->Cast<BoundFunctionExpression>();
+			auto &a = BoundComparisonExpression::Left(eq), &b = BoundComparisonExpression::Right(eq);
+			auto &left = a.Cast<BoundColumnRefExpression>(), &right = b.Cast<BoundColumnRefExpression>();
+			auto from = left.Binding(), to = right.Binding();
+			if (std::find(source_cols.begin(), source_cols.end(), from) == source_cols.end()) {
+				std::swap(from, to);
+			}
+			auto donors = predicate_transfer_graph::FindDomainSources(source, from);
+			auto targets = predicate_transfer_graph::FindPredicateTargets(dest, to);
+			auto type = a.GetReturnType();
+			if (donors.size() != 1 || targets.size() != 1 || donors[0].through_union || targets[0].through_union ||
+			    donors[0].input.type != LogicalOperatorType::LOGICAL_GET ||
+			    targets[0].input.type != LogicalOperatorType::LOGICAL_GET || !IsHashEndpoint(donors[0], type) ||
+			    !IsHashEndpoint(targets[0], type)) {
+				break;
+			}
+			auto *src = table_operator_manager.GetTableOperator(donors[0].binding.table_index.index);
+			auto *dst = table_operator_manager.GetTableOperator(targets[0].binding.table_index.index);
+			auto scan = [](LogicalOperator *node) {
+				while (node && node->type == LogicalOperatorType::LOGICAL_FILTER) {
+					node = node->children[0].get();
+				}
+				return node;
+			};
+			if (scan(src) != &donors[0].input || scan(dst) != &targets[0].input || src == dst ||
+			    (sender && (sender != src || receiver != dst))) {
+				break;
+			}
+			sender = src;
+			receiver = dst;
+			builds.push_back(donors[0].binding);
+			probes.push_back(targets[0].binding);
+			types.push_back(type);
+		}
+		if (builds.size() != arms.size() || builds.size() < 2) {
+			continue;
+		}
+		auto from = builds.front().table_index.index, to = probes.front().table_index.index;
+		EdgeInfo edge(std::move(types), *sender, std::move(builds), *receiver, std::move(probes));
+		edge.disjunctive = true;
+		edge.protect_left = true;
+		neighbor_matrix[from][to].push_back(edge);
+		neighbor_matrix[to][from].push_back(edge.Flip());
+	}
 }
 
 void BaseGraphManager::AddDomainEdge(LogicalOperator &source_input, const BoundColumnRefExpression &source_key,

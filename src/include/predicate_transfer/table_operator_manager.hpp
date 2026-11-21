@@ -83,7 +83,7 @@ private:
 	void CollectTableOperators(LogicalOperator &op, bool has_join_above = false);
 	void RecordRenameOneLevel(LogicalOperator &op);
 
-	static bool IsInnerEquiJoin(const LogicalOperator &op);
+	static bool HasTransferCondition(const LogicalOperator &op);
 
 
 	struct HashFunc {
