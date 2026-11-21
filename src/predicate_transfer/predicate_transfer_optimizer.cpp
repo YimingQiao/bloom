@@ -1,3 +1,4 @@
+#include "predicate_transfer/grouped_order_optimizer.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -1007,6 +1008,9 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		return plan;
 	}
 
+	if (!optimizer.OptimizerDisabled(OptimizerType::TOP_N) && !plan->HasSideEffects()) {
+		BoundOrderedProducts(optimizer.context, *plan);
+	}
 	CTEPredicates forwarded;
 	PushLocalCTEPredicates(*plan, forwarded);
 	plan = OptimizeScope(std::move(plan), log_skip);

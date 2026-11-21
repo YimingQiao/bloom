@@ -34,6 +34,7 @@ set(EXTENSION_SOURCES
     src/predicate_transfer/join_graph/filter_target.cpp
     src/predicate_transfer/materialized_cte_lifter.cpp
     src/predicate_transfer/post_transfer_join_optimizer.cpp
+    src/predicate_transfer/grouped_order_optimizer.cpp
     src/predicate_transfer/predicate_transfer_optimizer.cpp
     src/predicate_transfer/bloom_log.cpp
     src/predicate_transfer/rpt_result_collector.cpp
