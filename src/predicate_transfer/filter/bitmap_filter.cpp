@@ -297,31 +297,25 @@ FilterPropagateResult BitmapFilter::BitmapFilterRangeLookup(const BaseStatistics
 	if (min_value > max_value) {
 		return FilterPropagateResult::NO_PRUNING_POSSIBLE; // Invalid stats
 	}
-	if (max_value < config_.lower_bound || min_value > config_.upper_bound) {
+	const int64_t lo = std::max<int64_t>(min_value, config_.lower_bound);
+	const int64_t hi = std::min<int64_t>(max_value, config_.upper_bound);
+	if (lo > hi) {
 		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
 	}
-	uint64_t L = min_value < config_.lower_bound ? 0 : min_value - config_.lower_bound;
-	uint64_t R = std::min<uint64_t>(config_.upper_bound - config_.lower_bound, max_value - config_.lower_bound);
-	for (uint64_t i = L; i < (L + 63) && i <= R; i++) {
-		if (bf[i >> 6U] >> (i & 63ULL) & 1ULL) {
+	const uint64_t first = uint64_t(lo) - uint64_t(config_.lower_bound);
+	const uint64_t last = uint64_t(hi) - uint64_t(config_.lower_bound);
+	for (uint64_t word = first >> 6; word <= (last >> 6); ++word) {
+		auto bits = bf[word];
+		if (word == (first >> 6)) {
+			bits &= ~uint64_t(0) << (first & 63);
+		}
+		if (word == (last >> 6)) {
+			bits &= ~uint64_t(0) >> (63 - (last & 63));
+		}
+		if (bits) {
 			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 		}
 	}
-	for (uint64_t i = R; i > (R - 63) && i >= L; i--) {
-		if (bf[i >> 6U] >> (i & 63ULL) & 1ULL) {
-			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
-		}
-	}
-
-	L = (L / 64 + 1) * 64;
-	R = R / 64 * 64;
-
-	for (uint64_t i = L; i < R; i += 64) {
-		if (bf[i >> 6U]) {
-			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
-		}
-	}
-
 	return FilterPropagateResult::FILTER_ALWAYS_FALSE;
 }
 
