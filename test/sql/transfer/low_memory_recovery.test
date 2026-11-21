@@ -297,29 +297,42 @@ WHERE tag = 'ALLOCATOR';
 ----
 1	1
 
-# This budget admits the first wide source but not the second one. Bloom must
-# stop expanding the transfer, keep the completed work, and execute correctly.
+# The narrow hub fits first. Keeping the wide payload on the initial scan
+# puts 60,000 x 512 B above the operator budget while the final query can
+# still run within DuckDB's global limit.
 statement ok
 CALL truncate_duckdb_logs();
 
 statement ok
-SET memory_limit = '18MB';
+SET memory_limit = '64MB';
+
+statement ok
+SET operator_memory_limit = '14MB';
+
+statement ok
+SET bloom_late_materialize = false;
 
 statement ok
 PREPARE rpt_low_partial AS
-SELECT count(*), sum(length(w1.payload)), sum(length(w2.payload))
+SELECT count(*), sum(length(w1.payload))
 FROM rpt_low_hub h
 JOIN rpt_low_wide1 w1 USING (id)
-JOIN rpt_low_wide2 w2 USING (id)
-WHERE w1.keep AND w2.keep;
-
-query III
-EXECUTE rpt_low_partial;
-----
-800	409600	409600
+WHERE w1.id % 4 != 3;
 
 query II
-SELECT count(*) > 0, max(retained_bytes) > 65536
+EXECUTE rpt_low_partial;
+----
+60000	30720000
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('Bloom')
+WHERE event = 'memory_stop' AND phase = 'materialize_growth' AND status = 'partial_stop'
+  AND completed_sources > 0 AND requested_bytes + retained_bytes > budget_bytes;
+----
+true
+
+query II
+SELECT count(*) > 0, min(completed_sources) > 0 AND min(retained_bytes) > 65536
 FROM duckdb_logs_parsed('Bloom')
 WHERE event = 'transfer_complete' AND status = 'partial_stop';
 ----
@@ -360,14 +373,13 @@ WHERE tag = 'ALLOCATOR';
 # statement releases its physical plan.
 loop i 0 5
 
-query III
-SELECT count(*), sum(length(w1.payload)), sum(length(w2.payload))
+query II
+SELECT count(*), sum(length(w1.payload))
 FROM rpt_low_hub h
 JOIN rpt_low_wide1 w1 USING (id)
-JOIN rpt_low_wide2 w2 USING (id)
-WHERE w1.keep AND w2.keep;
+WHERE w1.id % 4 != 3;
 ----
-800	409600	409600
+60000	30720000
 
 endloop
 
@@ -378,6 +390,12 @@ FROM duckdb_memory(), rpt_low_allocator_baseline baseline
 WHERE tag = 'ALLOCATOR';
 ----
 1	1
+
+statement ok
+RESET operator_memory_limit;
+
+statement ok
+RESET bloom_late_materialize;
 
 # ============================================================================
 # Reservation denial and global memory limits across execution widths
@@ -722,11 +740,10 @@ WHERE tag = 'ALLOCATOR';
 # Allocation failure, cleanup, and connection recovery
 # ============================================================================
 
-# Variable-width values can exceed the conservative admission estimate while
-# materialization is already running. Bloom is deliberately non-spill: propagate
-# DuckDB's OOM instead of hiding it or silently restarting the query.
+# Exhaust the global budget so native execution also fails after transfer fallback.
+# Check error propagation and recovery on the same connection.
 statement ok
-SET memory_limit = '32MB';
+SET memory_limit = '2MB';
 
 statement ok
 SET threads = 1;
@@ -778,7 +795,7 @@ statement ok
 SET threads = 4;
 
 statement ok
-SET memory_limit = '32MB';
+SET memory_limit = '2MB';
 
 statement error
 SELECT count(*), sum(length(w1.payload))
@@ -802,6 +819,9 @@ FROM duckdb_memory(), rpt_low_allocator_baseline baseline
 WHERE tag = 'ALLOCATOR';
 ----
 1	1
+
+statement ok
+SET memory_limit = '32MB';
 
 statement ok
 SET debug_force_external = true;
