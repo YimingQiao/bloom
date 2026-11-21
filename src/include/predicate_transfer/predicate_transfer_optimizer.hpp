@@ -8,8 +8,6 @@
 #include "duckdb/optimizer/optimizer.hpp"
 
 namespace duckdb {
-struct PlannerExtensionInput;
-struct BoundStatement;
 
 class PredicateTransferOptimizer {
 public:
@@ -20,8 +18,6 @@ public:
 
 	//! Single-pass optimizer: build transfer graph, run excitation, rewrite the query plan.
 	unique_ptr<LogicalOperator> Optimize(unique_ptr<LogicalOperator> plan);
-
-	static void RewriteBoundStatement(PlannerExtensionInput &input, BoundStatement &statement);
 
 	string GetDebugInfo() const;
 	Optimizer &GetOptimizer() {

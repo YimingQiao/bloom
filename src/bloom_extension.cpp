@@ -1,7 +1,7 @@
 #define DUCKDB_EXTENSION_MAIN
 
-#include <cmath>
 #include "bloom_extension.hpp"
+#include "predicate_transfer/bound_plan_rewriter.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "predicate_transfer/cardinality_estimation/prepared_sampler.hpp"
 #include "predicate_transfer/config.hpp"
@@ -399,7 +399,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// A pre-optimizer callback invalidates DuckDB's decorrelated CTE dependencies even when it makes no edits.
 	PlannerExtension planner;
-	planner.post_bind_function = PredicateTransferOptimizer::RewriteBoundStatement;
+	planner.post_bind_function = RewriteBloomBoundStatement;
 	config.GetCallbackManager().Register(std::move(planner));
 	config.GetCallbackManager().Register(BloomOptimizerExtension());
 }
