@@ -33,6 +33,8 @@
 
 #include <algorithm>
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/storage/table/column_data.hpp"
+#include "duckdb/storage/table/column_segment.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
 #include "duckdb/storage/table/row_group_segment_tree.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -791,9 +793,10 @@ idx_t TableMaterialization::Count() const {
 
 // A bitmap scan amortizes decoding over each visited row group. Count only
 // distinct groups containing survivor row IDs, including partial groups.
-static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data, idx_t rowid_column, bool log) {
+static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data, idx_t rowid_column,
+                                 const vector<StorageIndex> &payload_columns, bool log) {
 	static constexpr idx_t SCAN_ROWS_PER_FETCH_ROW = 200; // At most 0.5% density.
-	auto required_coverage = data.Count() * SCAN_ROWS_PER_FETCH_ROW;
+	auto scan_rows_per_fetch = SCAN_ROWS_PER_FETCH_ROW;
 	auto groups = storage.GetRowGroupCollection()->GetRowGroups();
 	unordered_set<idx_t> seen;
 	idx_t covered = 0, start = 0, end = 0;
@@ -824,9 +827,20 @@ static bool IsSparsePayloadFetch(DataTable &storage, ColumnDataCollection &data,
 			end = start + count;
 			if (seen.insert(index).second) {
 				covered += count;
+				// DICT_FSST initializes its string decoder for every fetched row.
+				// A vector scan amortizes that work over STANDARD_VECTOR_SIZE rows.
+				for (auto &column : payload_columns) {
+					auto &data_column = group->GetNode().GetRawColumnData(column);
+					auto segment = data_column.GetSegmentTree().GetSegment(id - start);
+					if (segment->GetNode().GetCompressionFunction().type == CompressionType::COMPRESSION_DICT_FSST) {
+						scan_rows_per_fetch = STANDARD_VECTOR_SIZE;
+						break;
+					}
+				}
 			}
 		}
 	}
+	auto required_coverage = data.Count() * scan_rows_per_fetch;
 	if (log) {
 		std::cerr << "[PayloadFetchDensity] rows=" << data.Count() << " covered_rows=" << covered
 		          << " fetch=" << (covered >= required_coverage) << '\n';
@@ -881,7 +895,7 @@ bool TableMaterialization::TryFetchDeferred(const std::function<bool(idx_t)> &re
 		columns.push_back(table.GetStorageIndex(column));
 		fetch_types.push_back(types[i]);
 	}
-	if (columns.empty() || !IsSparsePayloadFetch(table.GetStorage(), *data_, rowid_chunk_col_, LogEnabled()) ||
+	if (columns.empty() || !IsSparsePayloadFetch(table.GetStorage(), *data_, rowid_chunk_col_, columns, LogEnabled()) ||
 	    !reserve_bytes(data_->AllocationSize())) {
 		return false;
 	}
