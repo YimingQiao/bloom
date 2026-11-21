@@ -25,6 +25,7 @@ public:
 	bool HasRuntimeCTEInputs() const {
 		return !runtime_cte_inputs.empty();
 	}
+	static bool IsPrimaryLookup(LogicalOperator &input, ColumnBinding key, bool allow_filtered = false);
 	static bool IsPrimaryKeyColumn(LogicalGet &get, ColumnBinding binding);
 	const unordered_map<idx_t, reference<LogicalOperator>> &GetAllTableOperators() const {
 		return table_operators;

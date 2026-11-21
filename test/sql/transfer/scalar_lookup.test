@@ -89,3 +89,25 @@ SELECT regexp_extract(content, '"total_intermediate_rows": ([0-9]+)', 1)::BIGINT
 FROM read_text('{TEST_DIR}/bloom_scalar_lookup.json');
 ----
 true
+
+# The primary key makes the bridge unique, while both product inputs retain
+# their duplicates. NULL equality and missing lookup keys produce no match.
+query III
+SELECT k.id,b.owner,count(*) FROM lookup_keys k JOIN lookup_badges b ON k.id IN
+ (SELECT p.id FROM lookup_posts p WHERE p.owner=b.owner AND p.owner IS NOT NULL)
+GROUP BY k.id,b.owner ORDER BY k.id;
+----
+1	1	4
+2	2	1
+
+# A bridge with duplicate matching pairs only establishes membership once.
+statement ok
+CREATE TABLE duplicate_bridge AS SELECT * FROM lookup_posts UNION ALL SELECT * FROM lookup_posts;
+
+query III
+SELECT k.id,b.owner,count(*) FROM lookup_keys k JOIN lookup_badges b ON k.id IN
+ (SELECT p.id FROM duplicate_bridge p WHERE p.owner=b.owner AND p.owner IS NOT NULL)
+GROUP BY k.id,b.owner ORDER BY k.id;
+----
+1	1	4
+2	2	1

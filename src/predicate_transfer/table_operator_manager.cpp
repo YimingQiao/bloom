@@ -11,6 +11,7 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -32,6 +33,31 @@ bool TableOperatorManager::IsPrimaryKeyColumn(LogicalGet &get, ColumnBinding bin
 	}
 	auto keys = table->GetPrimaryKey()->Cast<UniqueConstraint>().GetLogicalIndexes(table->GetColumns());
 	return keys.size() == 1 && get.GetColumnIds()[col].GetPrimaryIndex() == keys[0].index;
+}
+
+bool TableOperatorManager::IsPrimaryLookup(LogicalOperator &input, ColumnBinding key, bool allow_filtered) {
+	if (input.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &p = input.Cast<LogicalProjection>();
+		if (key.table_index != p.table_index || key.column_index.GetIndex() >= p.expressions.size()) {
+			return false;
+		}
+		for (auto &expr : p.expressions) {
+			if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF || expr->Cast<BoundColumnRefExpression>().Depth()) {
+				return false;
+			}
+		}
+		return IsPrimaryLookup(*input.children[0], p.GetExpression(key).Cast<BoundColumnRefExpression>().Binding(), allow_filtered);
+	}
+	if (input.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &scan = input.Cast<LogicalGet>();
+	if (scan.function.GetName() != "seq_scan" || (!allow_filtered && scan.table_filters.HasFilters()) ||
+	    !TableOperatorManager::IsPrimaryKeyColumn(scan, key)) {
+		return false;
+	}
+	auto &column = scan.GetColumnIds()[key.column_index];
+	return !column.HasChildren() && !column.HasType();
 }
 
 const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientContext &context) {

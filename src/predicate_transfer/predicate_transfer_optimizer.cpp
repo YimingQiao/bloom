@@ -394,27 +394,6 @@ static const BoundColumnRefExpression *LookupColumn(const Expression &expr) {
 	return expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF ? &expr.Cast<BoundColumnRefExpression>() : nullptr;
 }
 
-static bool IsPrimaryLookup(LogicalOperator &input, ColumnBinding key) {
-	if (input.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		auto &p = input.Cast<LogicalProjection>();
-		if (key.table_index != p.table_index ||
-		    std::any_of(p.expressions.begin(), p.expressions.end(), [](auto &expr) { return !LookupColumn(*expr); })) {
-			return false;
-		}
-		return IsPrimaryLookup(*input.children[0], LookupColumn(p.GetExpression(key))->Binding());
-	}
-	if (input.type != LogicalOperatorType::LOGICAL_GET) {
-		return false;
-	}
-	auto &scan = input.Cast<LogicalGet>();
-	if (scan.function.GetName() != "seq_scan" || scan.table_filters.HasFilters() ||
-	    !TableOperatorManager::IsPrimaryKeyColumn(scan, key)) {
-		return false;
-	}
-	auto &column = scan.GetColumnIds()[key.column_index];
-	return !column.HasChildren() && !column.HasType();
-}
-
 static bool ContainsColumn(const vector<ColumnBinding> &columns, ColumnBinding key) {
 	return std::find(columns.begin(), columns.end(), key) != columns.end();
 }
@@ -450,13 +429,65 @@ static unique_ptr<LogicalComparisonJoin> BuildPrimaryLookup(const JoinCondition 
 	return join;
 }
 
+// In (A x B) SEMI JOIN K, each (A,B) row can match at most one K row
+// when one equality references K's primary key. Evaluate that equality
+// before pairing with the independent side, preserving duplicates in A/B.
+static void FactorKeyedMembership(unique_ptr<LogicalOperator> &op) {
+	if (op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &join = op->Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::SEMI || join.conditions.size() != 2 || join.filter_pushdown ||
+	    join.children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+		return;
+	}
+	auto &product = *join.children[0];
+	const auto left = product.children[0]->GetColumnBindings();
+	const auto right = product.children[1]->GetColumnBindings();
+	idx_t sides[2];
+	idx_t primary = 2;
+	for (idx_t i = 0; i < 2; ++i) {
+		auto &cond = join.conditions[i];
+		if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+			return;
+		}
+		auto probe = LookupColumn(cond.GetLHS());
+		auto key = LookupColumn(cond.GetRHS());
+		if (!probe || !key || probe->Depth() || key->Depth()) {
+			return;
+		}
+		bool on_left = ContainsColumn(left, probe->Binding());
+		if (on_left == ContainsColumn(right, probe->Binding())) {
+			return;
+		}
+		sides[i] = on_left ? 0 : 1;
+		if (TableOperatorManager::IsPrimaryLookup(*join.children[1], key->Binding(), true)) {
+			primary = i;
+		}
+	}
+	auto wanted = op->GetColumnBindings();
+	if (primary == 2 || sides[0] == sides[1] || wanted.empty()) {
+		return;
+	}
+	auto other = 1 - primary;
+	auto lookup = BuildPrimaryLookup(join.conditions[primary], std::move(join.children[1]),
+	                                 std::move(product.children[sides[primary]]));
+	auto result = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+	result->conditions.push_back(join.conditions[other].Copy());
+	result->conditions[0].Swap();
+	result->children.push_back(std::move(lookup));
+	result->children.push_back(std::move(product.children[sides[other]]));
+	RestoreLookupLayout(op, std::move(result), wanted);
+}
+
 // A correlated scalar lookup on a primary key returns at most one row. If
 // an equality above it rejects a missing lookup, both edges are inner joins.
 // Evaluate the lookup on its keys before joining the independent input.
-static void FactorScalarLookups(unique_ptr<LogicalOperator> &op) {
+static void FactorProductLookups(unique_ptr<LogicalOperator> &op) {
 	for (auto &child : op->children) {
-		FactorScalarLookups(child);
+		FactorProductLookups(child);
 	}
+	FactorKeyedMembership(op);
 	if (op->type != LogicalOperatorType::LOGICAL_FILTER || op->expressions.size() != 1 ||
 	    op->expressions[0]->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
 	    op->children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
@@ -474,7 +505,7 @@ static void FactorScalarLookups(unique_ptr<LogicalOperator> &op) {
 	}
 	auto *probe = LookupColumn(cond.GetLHS());
 	auto *key = LookupColumn(cond.GetRHS());
-	if (!probe || !key || !IsPrimaryLookup(*single.children[1], key->Binding())) {
+	if (!probe || !key || !TableOperatorManager::IsPrimaryLookup(*single.children[1], key->Binding())) {
 		return;
 	}
 	auto &eq = op->expressions[0]->Cast<BoundFunctionExpression>();
@@ -515,7 +546,7 @@ static void ApplyNonTransferOptimizations(Optimizer &optimizer, unique_ptr<Logic
 		BoundOrderedProducts(optimizer.context, *plan);
 	}
 	if (!optimizer.OptimizerDisabled(OptimizerType::JOIN_ORDER)) {
-		FactorScalarLookups(plan);
+		FactorProductLookups(plan);
 	}
 }
 
