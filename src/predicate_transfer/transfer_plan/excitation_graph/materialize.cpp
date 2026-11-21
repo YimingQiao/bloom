@@ -65,28 +65,23 @@ idx_t ExcitationGraphManager::ComputeBaseTableRowIdSpan(const LogicalOperator &o
 }
 
 void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
-	for (auto &entry : cascade_filters_) {
-		idx_t table_id = entry.first;
-		if (!table_operator_manager.IsRuntimeCTEInput(table_id) && state_.HasCardinality(table_id) &&
-		    state_.Cardinality(table_id) == 0.0) {
-			continue;
-		}
-		auto &cascade_filters = entry.second;
-		if (cascade_filters.empty()) {
-			continue;
-		}
-
-		auto *op = table_operator_manager.GetTableOperator(table_id);
-		if (!op) {
+	for (auto &entry : table_operator_manager.GetAllTableOperators()) {
+		const auto table_id = entry.first;
+		auto *op = &entry.second.get();
+		auto *scanner = executor_.Find(*op);
+		auto filters = cascade_filters_.find(table_id);
+		const bool has_filters = filters != cascade_filters_.end() && !filters->second.empty();
+		// A sender can already have evaluated an expensive local predicate.
+		// Its pruned rows need the same payload fetch or bitmap as a receiver.
+		if (!has_filters && !(op->type == LogicalOperatorType::LOGICAL_FILTER && scanner &&
+		                      scanner->IsMaterialized() && scanner->IsPruned())) {
 			continue;
 		}
 
-		if (executor_.IsMaterialized(*op)) {
+		if (scanner && scanner->IsMaterialized()) {
 			// Materialized destinations finish the join stage with a row-id
 			// bitmap over their fully filtered in-memory data. The executor
 			// compacts any still-pending BFs first.
-			auto *scanner = executor_.Find(*op);
-			D_ASSERT(scanner);
 			// Existing data is already retained. Compact() allocates one additional
 			// collection only when a native expression or Bloom filter is pending.
 			auto compaction_memory =
@@ -140,6 +135,10 @@ void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 			}
 		}
 
+		if (!has_filters) {
+			continue;
+		}
+		auto &cascade_filters = filters->second;
 		// Keep the tuple intact: single keys can be pushed into the scan, while
 		// composite filters probe the scan output before it reaches the join.
 		auto &direct = direct_filters_[table_id];
