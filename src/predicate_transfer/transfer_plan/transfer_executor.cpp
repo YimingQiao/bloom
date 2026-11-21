@@ -31,7 +31,7 @@ public:
 	void ExecuteTask() override {
 		ColumnDataLocalScanState local_state;
 		DataChunk chunk;
-		collection.InitializeScanChunk(chunk);
+		collection.InitializeScanChunk(scan_state.scan_state, chunk);
 		while (collection.Scan(scan_state, local_state, chunk)) {
 			if (chunk.size() > 0) {
 				function(task_id, chunk);
@@ -90,21 +90,21 @@ static void ExecuteIndexedTasks(ClientContext &context, idx_t task_count, const 
 }
 
 static void ScanCollection(ClientContext &context, const ColumnDataCollection &collection, idx_t task_count,
-                           ParallelCollectionScanTask::ScanFunction function) {
+                           ParallelCollectionScanTask::ScanFunction function, vector<column_t> columns = {}) {
+	ColumnDataParallelScanState scan_state;
+	if (columns.empty()) {
+		collection.InitializeScan(scan_state);
+	} else {
+		collection.InitializeScan(scan_state, std::move(columns));
+	}
 	if (task_count <= 1) {
 		DataChunk chunk;
-		collection.InitializeScanChunk(chunk);
-		for (idx_t chunk_idx = 0; chunk_idx < collection.ChunkCount(); chunk_idx++) {
-			collection.FetchChunk(chunk_idx, chunk);
-			if (chunk.size() > 0) {
-				function(0, chunk);
-			}
+		collection.InitializeScanChunk(scan_state.scan_state, chunk);
+		while (collection.Scan(scan_state.scan_state, chunk)) {
+			function(0, chunk);
 		}
 		return;
 	}
-
-	ColumnDataParallelScanState scan_state;
-	collection.InitializeScan(scan_state);
 	TaskExecutor executor(context);
 	for (idx_t task_id = 0; task_id < task_count; task_id++) {
 		executor.ScheduleTask(
@@ -449,14 +449,18 @@ shared_ptr<RPTFilter> TransferExecutor::FinalizeRowIDBitmap(LogicalOperator &op)
 	vector<int64_t> local_max_rids(task_count, std::numeric_limits<int64_t>::min());
 
 	ScanCollection(context_, *collection, task_count, [&](idx_t task_id, DataChunk &chunk) {
-		auto &rid_vec = chunk.data[rowid_chunk_col];
+		auto &rid_vec = chunk.data[0];
 		rid_vec.Flatten();
 		auto rid_data = FlatVector::GetData<int64_t>(rid_vec);
+		auto low = local_min_rids[task_id];
+		auto high = local_max_rids[task_id];
 		for (idx_t row_idx = 0; row_idx < chunk.size(); row_idx++) {
-			local_min_rids[task_id] = MinValue(local_min_rids[task_id], rid_data[row_idx]);
-			local_max_rids[task_id] = MaxValue(local_max_rids[task_id], rid_data[row_idx]);
+			low = MinValue(low, rid_data[row_idx]);
+			high = MaxValue(high, rid_data[row_idx]);
 		}
-	});
+		local_min_rids[task_id] = low;
+		local_max_rids[task_id] = high;
+	}, {rowid_chunk_col});
 
 	int64_t min_rid = std::numeric_limits<int64_t>::max();
 	int64_t max_rid = std::numeric_limits<int64_t>::min();
@@ -470,9 +474,9 @@ shared_ptr<RPTFilter> TransferExecutor::FinalizeRowIDBitmap(LogicalOperator &op)
 	}
 
 	auto bitmap = make_shared_ptr<BitmapFilter>(context_, BitmapFilterConfig(min_rid, max_rid));
-	const vector<idx_t> row_id_columns {rowid_chunk_col};
+	const vector<idx_t> row_id_columns {0};
 	ScanCollection(context_, *collection, task_count,
-	               [&](idx_t, DataChunk &chunk) { bitmap->Insert(chunk, row_id_columns); });
+	               [&](idx_t, DataChunk &chunk) { bitmap->Insert(chunk, row_id_columns); }, {rowid_chunk_col});
 	bitmap->SetValid();
 	return bitmap;
 }
