@@ -1,0 +1,49 @@
+# name: test/sql/transfer/post_transfer_join_optimizer.test
+# description: Post-transfer join ordering preserves bindings and respects independently disabled passes.
+# group: [transfer]
+
+require bloom
+
+statement ok
+SET threads=4;
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER id, i%97=0 keep FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER id, (i%50000)::INTEGER a FROM range(200000) t(i);
+
+statement ok
+CREATE TABLE c AS SELECT i::INTEGER id, (i%200000)::INTEGER b FROM range(550000) t(i);
+
+statement ok
+CREATE TABLE x AS SELECT i::INTEGER id, (i%550000)::INTEGER c FROM range(1000000) t(i);
+
+statement ok
+CREATE VIEW totals AS SELECT count(*),sum(x.id),sum(c.id),sum(b.id),sum(a.id)
+FROM a JOIN b ON a.id=b.a JOIN c ON b.id=c.b JOIN x ON x.c=c.id WHERE a.keep;
+
+# Keep the four-way region visible to the post-transfer passes.
+statement ok
+SET disabled_optimizers='join_filter_pushdown,column_lifetime,unused_columns';
+
+query IIIII
+SELECT * FROM totals;
+----
+10320	5159767800	2605567800	954367800	257767800
+
+statement ok
+SET disabled_optimizers='join_filter_pushdown,column_lifetime,unused_columns,join_order';
+
+query IIIII
+SELECT * FROM totals;
+----
+10320	5159767800	2605567800	954367800	257767800
+
+statement ok
+SET disabled_optimizers='join_filter_pushdown,column_lifetime,unused_columns,build_side_probe_side';
+
+query IIIII
+SELECT * FROM totals;
+----
+10320	5159767800	2605567800	954367800	257767800

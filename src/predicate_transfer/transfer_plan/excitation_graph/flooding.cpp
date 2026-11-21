@@ -339,18 +339,12 @@ void ExcitationGraphManager::InitEstimator() {
 	estimator_ = make_uniq<SamplingCardinalityEstimator>(context, config.sampling);
 }
 
-bool ExcitationGraphManager::PreferOuterProbe(LogicalGet &get, idx_t first, idx_t second) const {
-	const auto dimension = get.table_index.index;
-	if (!executor_.IsMaterialized(get)) {
-		return false;
+optional_idx ExcitationGraphManager::FilteredCardinality(idx_t table_id) const {
+	if (!state_.HasCardinality(table_id)) {
+		return {};
 	}
-	if (!state_.HasCardinality(dimension) || !state_.HasCardinality(first) || !state_.HasCardinality(second)) {
-		return false;
-	}
-	const auto keys = state_.Cardinality(dimension);
-	const auto first_rows = state_.Cardinality(first);
-	return keys > 0 && keys < ComputeBaseTableRows(get) && first_rows > keys &&
-	       state_.Cardinality(second) > keys + first_rows;
+	// A sampled zero must never stand in for a proven empty scan.
+	return MaxValue<idx_t>(1, LossyNumericCast<idx_t>(state_.Cardinality(table_id)));
 }
 
 idx_t ExcitationGraphManager::ComputeBaseTableRows(const LogicalOperator &op) const {

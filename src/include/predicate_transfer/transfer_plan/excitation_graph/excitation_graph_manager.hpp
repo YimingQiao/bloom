@@ -47,7 +47,7 @@ public:
 
 	TableTransferResult GetTableResult(idx_t table_id, LogicalOperator &op);
 
-	bool PreferOuterProbe(LogicalGet &get, idx_t first, idx_t second) const;
+	optional_idx FilteredCardinality(idx_t table_id) const;
 
 	void ClearMaterializedScanners() {
 		executor_.Clear();

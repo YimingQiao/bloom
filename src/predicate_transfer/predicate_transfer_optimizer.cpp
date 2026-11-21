@@ -1,5 +1,5 @@
+#include "predicate_transfer/post_transfer_join_optimizer.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "predicate_transfer/predicate_transfer_optimizer.hpp"
 #include "predicate_transfer/materialized_cte_lifter.hpp"
 #include "predicate_transfer/bloom_log.hpp"
@@ -755,71 +755,9 @@ static void InjectDefaultScanFilters(ExcitationGraphManager &manager, unique_ptr
 // Final query plan rewrite
 //===--------------------------------------------------------------------===//
 
-// After transfer, a PK-preserving left join D LEFT JOIN F1 produces at
-// most |D| + |F1| rows. If another independent F2 is larger, hash that
-// smaller intermediate and distribute the expanding work over F2's scan.
-static void ChooseOuterProbe(LogicalOperator &parent, const ExcitationGraphManager &manager) {
-	for (auto &child : parent.children) {
-		ChooseOuterProbe(*child, manager);
-	}
-	if ((parent.type != LogicalOperatorType::LOGICAL_PROJECTION && parent.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) ||
-	    parent.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		return;
-	}
-	auto &join = parent.children[0]->Cast<LogicalComparisonJoin>();
-	if (join.join_type != JoinType::LEFT || join.filter_pushdown || join.conditions.size() != 1 ||
-	    join.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	    join.children[1]->type != LogicalOperatorType::LOGICAL_GET) {
-		return;
-	}
-	auto &lower = join.children[0]->Cast<LogicalComparisonJoin>();
-	if (lower.join_type != JoinType::LEFT || lower.conditions.size() != 1 ||
-	    lower.children[0]->type != LogicalOperatorType::LOGICAL_GET || lower.children[1]->type != LogicalOperatorType::LOGICAL_GET) {
-		return;
-	}
-	auto &key = join.conditions[0];
-	auto &first_key = lower.conditions[0];
-	if (!key.IsComparison() || !first_key.IsComparison() || key.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
-	    first_key.GetComparisonType() != ExpressionType::COMPARE_EQUAL || !key.GetLHS().Equals(first_key.GetLHS()) ||
-	    key.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-	    key.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-	    first_key.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-		return;
-	}
-	auto &dimension = lower.children[0]->Cast<LogicalGet>();
-	auto &first = lower.children[1]->Cast<LogicalGet>();
-	auto &second = join.children[1]->Cast<LogicalGet>();
-	if (!TableOperatorManager::IsPrimaryKeyColumn(dimension, key.GetLHS().Cast<BoundColumnRefExpression>().Binding()) ||
-	    !manager.PreferOuterProbe(dimension, first.table_index.index, second.table_index.index)) {
-		return;
-	}
-	// These parents define their own output bindings. Positional references,
-	// if present, would still refer to the original input layout.
-	bool positional = false;
-	LogicalOperatorVisitor::EnumerateExpressions(parent, [&](unique_ptr<Expression> *expr) {
-		if (*expr) {
-			ExpressionIterator::EnumerateExpression(*expr, [&](Expression &child) {
-				positional |= child.GetExpressionType() == ExpressionType::BOUND_REF;
-			});
-		}
-	});
-	if (positional) {
-		return;
-	}
-	auto probe_key = key.GetRHS().Copy();
-	auto build_key = key.GetLHS().Copy();
-	join.conditions[0] = JoinCondition(std::move(probe_key), std::move(build_key), ExpressionType::COMPARE_EQUAL);
-	std::swap(join.children[0], join.children[1]);
-	std::swap(join.left_projection_map, join.right_projection_map);
-	join.join_type = JoinType::RIGHT;
-	join.ResolveOperatorTypes();
-}
-
 unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_ptr<LogicalOperator> plan) {
 	auto &excitation_mgr = static_cast<ExcitationGraphManager &>(*graph_manager);
-	if (!optimizer.OptimizerDisabled(OptimizerType::BUILD_SIDE_PROBE_SIDE)) {
-		ChooseOuterProbe(*plan, excitation_mgr);
-	}
+	reference_set_t<LogicalOperator> updated;
 	auto enable_profiler = ClientConfig::GetConfig(optimizer.context).enable_profiler || config.log_transfer_steps;
 	ColumnBindingReplacer binding_replacer;
 
@@ -890,6 +828,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 			auto old_bindings = op->GetColumnBindings();
 			auto new_table_index = optimizer.binder.GenerateTableIndex();
 			auto input_table_index = optimizer.binder.GenerateTableIndex();
+			const auto materialized_rows = result.scanner->Count();
 			if (auto scan = BuildMemoryScan(excitation_mgr, *result.scanner, result.owns_materialized_data,
 			                                old_bindings, op->types, new_table_index, input_table_index, get, targets)) {
 				auto new_bindings = scan->GetColumnBindings();
@@ -897,6 +836,8 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 				for (idx_t i = 0; i < old_bindings.size(); i++) {
 					binding_replacer.replacement_bindings.emplace_back(old_bindings[i], new_bindings[i]);
 				}
+				scan->SetEstimatedCardinality(materialized_rows);
+				updated.insert(*scan);
 				return scan;
 			}
 			// A wanted binding is missing from the materialized data (seen with
@@ -914,6 +855,13 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%lu → DefaultScan\n", table_id);
 			}
 			InjectDefaultScanFilters(excitation_mgr, op, result.row_id_filter, result.direct_filters);
+			if (result.direct_filters || result.row_id_filter) {
+				auto rows = excitation_mgr.FilteredCardinality(table_id);
+				if (rows.IsValid() && op->type != LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
+					op->SetEstimatedCardinality(rows.GetIndex());
+					updated.insert(*op);
+				}
+			}
 			return op;
 		}
 		return op;
@@ -926,6 +874,9 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 	// The caller pulls empty results up after binding replacement is complete.
 	excitation_mgr.ClearMaterializedScanners();
 	excitation_mgr.FinalizeMemoryReservationForExecution();
+	if (!updated.empty()) {
+		OptimizePostTransferJoins(optimizer, *plan, updated, config.log_transfer_steps);
+	}
 	return plan;
 }
 
