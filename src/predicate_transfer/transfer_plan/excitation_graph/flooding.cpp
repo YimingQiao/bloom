@@ -810,9 +810,8 @@ void ExcitationGraphManager::PropagateZeroCardinality(idx_t table_id, const vect
 		state_.MarkZero(neighbor_id);
 
 		state_.AddDependency(neighbor_id, table_id);
-		cascade_filters_[neighbor_id].clear();
-		direct_filters_[neighbor_id].clear();
-		row_id_filters_.erase(neighbor_id);
+		// A sampled zero only affects scheduling. Keep exact incoming filters
+		// for finalization, which can verify an empty materialized scan.
 	}
 }
 
@@ -1006,14 +1005,25 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 			continue;
 		}
 		auto informative_candidates = CollectOutgoingEdges(table_id);
-		if (informative_candidates.empty()) {
+		auto *source_op = table_operator_manager.GetTableOperator(table_id);
+		if (!source_op) {
+			continue;
+		}
+		// An exact empty terminal can retire the whole opposite CTE, including
+		// its producer. A sparse estimate only schedules the scan for verification.
+		const bool verify_terminal = informative_candidates.empty() && source_op->type == LogicalOperatorType::LOGICAL_GET &&
+		    !executor_.IsMaterialized(*source_op) && !cascade_filters_[table_id].empty() &&
+		    state_.Cardinality(table_id) * config.sampling.target_rows <= ComputeBaseTableRows(*source_op) &&
+		    std::any_of(neighbor_matrix.at(table_id).begin(), neighbor_matrix.at(table_id).end(),
+		                [&](const auto &neighbor) { return table_operator_manager.IsRuntimeCTEInput(neighbor.first); });
+		if (informative_candidates.empty() && !verify_terminal) {
 			if (bloom_diagnostic_log) {
 				execution_history << ":no_edges;";
 			}
 			continue;
 		}
 
-		if (state_.Cardinality(table_id) == 0.0) {
+		if (!verify_terminal && state_.Cardinality(table_id) == 0.0) {
 			if (bloom_diagnostic_log) {
 				execution_history << ":zero{";
 				for (auto &edge : informative_candidates) {
@@ -1053,10 +1063,6 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 			continue;
 		}
 
-		auto *source_op = table_operator_manager.GetTableOperator(table_id);
-		if (!source_op) {
-			continue;
-		}
 		auto retained_memory = RetainedMemoryUsage();
 		idx_t requested_memory = 0;
 		if (!executor_.IsMaterialized(*source_op)) {
@@ -1121,6 +1127,20 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 		auto estimated_source_card = state_.Cardinality(table_id);
 		mat_ms += round_mat;
 		auto *source_scanner = executor_.Find(*source_op);
+		if (verify_terminal) {
+			materialized_source_count_++;
+			continue;
+		}
+		// A complete, empty collection is an exact zero. Reuse the zero
+		// propagation path unless a CTE reference needs a per-consumer filter.
+		if (source_scanner && source_scanner->IsMaterialized() && source_scanner->Count() == 0 &&
+		    std::none_of(informative_candidates.begin(), informative_candidates.end(), [&](const auto &edge) {
+			    return table_operator_manager.IsRuntimeCTEInput(edge->destination);
+		    })) {
+			materialized_source_count_++;
+			state_.MarkZero(table_id);
+			continue;
+		}
 		// The current collection is already part of retained memory. Only
 		// Compact() needs another collection, and only while filters remain.
 		auto compaction_memory = source_scanner && source_scanner->NeedsCompaction() && source_scanner->GetData()

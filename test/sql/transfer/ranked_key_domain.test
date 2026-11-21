@@ -238,3 +238,29 @@ SELECT count(*),sum(r.seq)
 FROM selected_groups s JOIN recent r ON s.grp=r.payload AND r.rn=1 WHERE s.grp=0;
 ----
 1667	162532500
+
+# A semi join above a rank may send its key domain to the matching input.
+# Only a verified empty scan can discard the ranking. A single rare match
+# must survive, even when none of the sampled rows match it.
+statement ok
+CREATE TABLE ranked_population AS SELECT i::INTEGER id, (i%3)::INTEGER grp FROM range(30000) t(i);
+
+statement ok
+CREATE TABLE possible_keys AS SELECT (30000+i)::INTEGER id FROM range(30000) t(i);
+
+query I
+WITH population AS MATERIALIZED (SELECT id,grp FROM ranked_population WHERE id%2=0),
+ranked AS (SELECT id,rank() OVER (PARTITION BY grp ORDER BY id) rn FROM population)
+SELECT count(*) FROM ranked WHERE rn<=4 AND id IN (SELECT id FROM possible_keys);
+----
+0
+
+statement ok
+INSERT INTO possible_keys VALUES (0);
+
+query II
+WITH population AS MATERIALIZED (SELECT id,grp FROM ranked_population WHERE id%2=0),
+ranked AS (SELECT id,rank() OVER (PARTITION BY grp ORDER BY id) rn FROM population)
+SELECT count(*),sum(rn) FROM ranked WHERE rn<=4 AND id IN (SELECT id FROM possible_keys);
+----
+1	1
