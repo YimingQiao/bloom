@@ -966,6 +966,125 @@ static void PullUpTransferEmpties(unique_ptr<LogicalOperator> &op, unordered_set
 	op = make_uniq<LogicalEmptyResult>(std::move(op));
 }
 
+static const BoundColumnRefExpression *LookupColumn(const Expression &expr) {
+	return expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF ? &expr.Cast<BoundColumnRefExpression>() : nullptr;
+}
+
+static bool IsPrimaryLookup(LogicalOperator &input, ColumnBinding key) {
+	if (input.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &p = input.Cast<LogicalProjection>();
+		if (key.table_index != p.table_index ||
+		    std::any_of(p.expressions.begin(), p.expressions.end(), [](auto &expr) { return !LookupColumn(*expr); })) {
+			return false;
+		}
+		return IsPrimaryLookup(*input.children[0], LookupColumn(p.GetExpression(key))->Binding());
+	}
+	if (input.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &scan = input.Cast<LogicalGet>();
+	if (scan.function.GetName() != "seq_scan" || scan.table_filters.HasFilters() ||
+	    !TableOperatorManager::IsPrimaryKeyColumn(scan, key)) {
+		return false;
+	}
+	auto &column = scan.GetColumnIds()[key.column_index];
+	return !column.HasChildren() && !column.HasType();
+}
+
+static bool ContainsColumn(const vector<ColumnBinding> &columns, ColumnBinding key) {
+	return std::find(columns.begin(), columns.end(), key) != columns.end();
+}
+
+static void RestoreLookupLayout(unique_ptr<LogicalOperator> &op, unique_ptr<LogicalOperator> result,
+                                const vector<ColumnBinding> &wanted) {
+	auto available = result->GetColumnBindings();
+	vector<ProjectionIndex> keep;
+	for (auto &binding : wanted) {
+		auto pos = std::find(available.begin(), available.end(), binding);
+		D_ASSERT(pos != available.end());
+		keep.emplace_back(pos - available.begin());
+	}
+	if (op->has_estimated_cardinality) {
+		result->SetEstimatedCardinality(op->estimated_cardinality);
+	}
+	op = LogicalJoin::PromoteJoinSide(std::move(result), std::move(keep));
+}
+
+// A correlated scalar lookup on a primary key returns at most one row. If
+// an equality above it rejects a missing lookup, both edges are inner joins.
+// Evaluate the lookup on its keys before joining the independent input.
+static void FactorScalarLookups(unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		FactorScalarLookups(child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_FILTER || op->expressions.size() != 1 ||
+	    op->expressions[0]->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+	    op->children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &single = op->children[0]->Cast<LogicalComparisonJoin>();
+	if (single.join_type != JoinType::SINGLE || single.conditions.size() != 1 ||
+	    single.children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+		return;
+	}
+	auto &cond = single.conditions[0];
+	if (!cond.IsComparison() || (cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+	                            cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
+		return;
+	}
+	auto *probe = LookupColumn(cond.GetLHS());
+	auto *key = LookupColumn(cond.GetRHS());
+	if (!probe || !key || !IsPrimaryLookup(*single.children[1], key->Binding())) {
+		return;
+	}
+	auto &eq = op->expressions[0]->Cast<BoundFunctionExpression>();
+	auto *left = LookupColumn(BoundComparisonExpression::Left(eq));
+	auto *right = LookupColumn(BoundComparisonExpression::Right(eq));
+	if (!left || !right) {
+		return;
+	}
+	auto outputs = single.children[1]->GetColumnBindings();
+	if (ContainsColumn(outputs, left->Binding())) {
+		std::swap(left, right);
+	}
+	if (!ContainsColumn(outputs, right->Binding())) {
+		return;
+	}
+	auto &cross = *single.children[0];
+	auto keyed = ContainsColumn(cross.children[0]->GetColumnBindings(), probe->Binding()) ? 0U : 1U;
+	auto independent = 1U - keyed;
+	if (!ContainsColumn(cross.children[keyed]->GetColumnBindings(), probe->Binding()) ||
+	    !ContainsColumn(cross.children[independent]->GetColumnBindings(), left->Binding())) {
+		return;
+	}
+	auto wanted = op->GetColumnBindings();
+	auto lookup = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+	if (cross.children[keyed]->has_estimated_cardinality) {
+		lookup->SetEstimatedCardinality(cross.children[keyed]->estimated_cardinality);
+	}
+	lookup->conditions.push_back(cond.Copy());
+	// Build on the correlation keys. They contain no duplicates after
+	// decorrelation in the common case; duplicates are valid here too.
+	lookup->conditions[0].Swap();
+	lookup->children.push_back(std::move(single.children[1]));
+	lookup->children.push_back(std::move(cross.children[keyed]));
+	auto hash_join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+	hash_join->conditions.emplace_back(left->Copy(), right->Copy(), ExpressionType::COMPARE_EQUAL);
+	hash_join->children.push_back(std::move(cross.children[independent]));
+	hash_join->children.push_back(std::move(lookup));
+	RestoreLookupLayout(op, std::move(hash_join), wanted);
+}
+
+// These rules need DuckDB's optimized operators and run before SSPT.
+static void ApplyNonTransferOptimizations(Optimizer &optimizer, unique_ptr<LogicalOperator> &plan) {
+	if (!optimizer.OptimizerDisabled(OptimizerType::TOP_N) && !plan->HasSideEffects()) {
+		BoundOrderedProducts(optimizer.context, *plan);
+	}
+	if (!optimizer.OptimizerDisabled(OptimizerType::JOIN_ORDER) && !plan->HasSideEffects()) {
+		FactorScalarLookups(plan);
+	}
+}
+
 unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<LogicalOperator> plan) {
 	auto monitor_skips = BloomStructuredLoggingEnabled(optimizer.context) && CountJoins(*plan) > 0 &&
 	                     CountMonitorableBloomSources(*plan, config.sampling.mode == RPTSamplingMode::INSTANT) >= 2;
@@ -1008,9 +1127,7 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::Optimize(unique_ptr<Logi
 		return plan;
 	}
 
-	if (!optimizer.OptimizerDisabled(OptimizerType::TOP_N) && !plan->HasSideEffects()) {
-		BoundOrderedProducts(optimizer.context, *plan);
-	}
+	ApplyNonTransferOptimizations(optimizer, plan);
 	CTEPredicates forwarded;
 	PushLocalCTEPredicates(*plan, forwarded);
 	plan = OptimizeScope(std::move(plan), log_skip);

@@ -1,0 +1,91 @@
+# name: test/sql/transfer/scalar_lookup.test
+# description: A scalar primary-key lookup can join correlation keys before an independent input.
+# group: [transfer]
+
+require bloom
+
+statement ok
+CREATE TABLE lookup_posts(id INTEGER PRIMARY KEY, owner INTEGER);
+
+statement ok
+INSERT INTO lookup_posts SELECT i, CASE WHEN i%10=0 THEN NULL ELSE i%7 END FROM range(1,101) r(i);
+
+statement ok
+CREATE TABLE lookup_keys AS SELECT unnest([1,1,2,10,101,NULL])::INTEGER AS id;
+
+statement ok
+CREATE TABLE lookup_badges AS SELECT unnest([1,1,2,NULL])::INTEGER AS owner;
+
+# Repeated outer keys and repeated matching badges both survive. A missing
+# primary key and a stored NULL payload give an empty scalar count.
+query II
+SELECT k.id,(SELECT count(*) FROM lookup_badges b WHERE b.owner =
+             (SELECT p.owner FROM lookup_posts p WHERE p.id=k.id)) AS n
+FROM lookup_keys k ORDER BY k.id NULLS LAST;
+----
+1	2
+1	2
+2	1
+10	0
+101	0
+NULL	0
+
+# NULL-safe equality observes a missing lookup, so the scalar join must stay.
+query II
+SELECT k.id,(SELECT count(*) FROM lookup_badges b WHERE b.owner IS NOT DISTINCT FROM
+             (SELECT p.owner FROM lookup_posts p WHERE p.id=k.id)) AS n
+FROM lookup_keys k ORDER BY k.id NULLS LAST;
+----
+1	2
+1	2
+2	1
+10	1
+101	1
+NULL	1
+
+# An unconstrained scalar lookup must still reject multiple matches.
+statement ok
+CREATE TABLE duplicate_lookup AS SELECT * FROM lookup_posts UNION ALL SELECT * FROM lookup_posts WHERE id=1;
+
+statement error
+SELECT k.id,(SELECT count(*) FROM lookup_badges b WHERE b.owner =
+             (SELECT p.owner FROM duplicate_lookup p WHERE p.id=k.id))
+FROM lookup_keys k;
+----
+More than one row returned
+
+# Reducing this case must avoid materializing 4000 x 2000 rows. Count the
+# intermediate rows rather than checking wall time or an entire plan string.
+statement ok
+CREATE TABLE many_keys AS SELECT i::INTEGER AS id FROM range(1,4001) r(i);
+
+statement ok
+CREATE TABLE many_badges AS SELECT (i%29)::INTEGER AS owner FROM range(2000) r(i);
+
+statement ok
+CREATE TABLE many_posts(id INTEGER PRIMARY KEY, owner INTEGER);
+
+statement ok
+INSERT INTO many_posts SELECT id,id%29 FROM many_keys;
+
+statement ok
+SET enable_profiling='json';
+
+statement ok
+SET profiling_output='{TEST_DIR}/bloom_scalar_lookup.json';
+
+query I
+WITH c AS MATERIALIZED (SELECT * FROM many_keys)
+SELECT sum(v) FROM (SELECT id,(SELECT count(*) FROM many_badges b WHERE b.owner =
+                               (SELECT p.owner FROM many_posts p WHERE p.id=c.id)) AS v FROM c) t;
+----
+275863
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT regexp_extract(content, '"total_intermediate_rows": ([0-9]+)', 1)::BIGINT < 8000000
+FROM read_text('{TEST_DIR}/bloom_scalar_lookup.json');
+----
+true
