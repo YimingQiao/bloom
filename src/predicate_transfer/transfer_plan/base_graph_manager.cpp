@@ -291,11 +291,15 @@ static bool IsHashEndpoint(const predicate_transfer_graph::FilterTarget &target,
 	return value && value->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
 }
 
-// A transfer key must resolve to one base scan with the same hash value.
 // A UNION branch cannot represent the key domain of the whole input.
-static bool IsSingleBaseKey(const vector<predicate_transfer_graph::FilterTarget> &targets, const LogicalType &type) {
-	return targets.size() == 1 && !targets.front().through_union &&
-	       targets.front().input.type == LogicalOperatorType::LOGICAL_GET && IsHashEndpoint(targets.front(), type);
+static bool IsSingleScanKey(const vector<predicate_transfer_graph::FilterTarget> &targets, const LogicalType &type,
+                            bool allow_materialized = false) {
+	if (targets.size() != 1 || targets.front().through_union) {
+		return false;
+	}
+	const auto scan = targets.front().input.type;
+	return (scan == LogicalOperatorType::LOGICAL_GET || (allow_materialized && scan == LogicalOperatorType::LOGICAL_CHUNK_GET)) &&
+	       IsHashEndpoint(targets.front(), type);
 }
 
 // A traced column belongs to the registered vertex only if peeling its scan
@@ -371,7 +375,7 @@ void BaseGraphManager::AddDisjunctiveEdges(LogicalOperator &op) {
 			auto donors = predicate_transfer_graph::FindDomainSources(source, from, true);
 			auto targets = predicate_transfer_graph::FindPredicateTargets(dest, to);
 			auto type = a.GetReturnType();
-			if (!IsSingleBaseKey(donors, type) || !IsSingleBaseKey(targets, type)) {
+			if (!IsSingleScanKey(donors, type) || !IsSingleScanKey(targets, type)) {
 				break;
 			}
 			auto *src = FindFilterVertex(table_operator_manager, donors.front());
@@ -457,7 +461,7 @@ void BaseGraphManager::AddRankPartitionEdge(LogicalOperator &source_input, const
 		return;
 	}
 	auto winner = predicate_transfer_graph::FindDomainSources(target_input, target_key.Binding());
-	if (!IsSingleBaseKey(winner, target_key.GetReturnType())) {
+	if (!IsSingleScanKey(winner, target_key.GetReturnType())) {
 		return;
 	}
 	auto &receiver = winner[0].input.Cast<LogicalGet>();
@@ -465,7 +469,7 @@ void BaseGraphManager::AddRankPartitionEdge(LogicalOperator &source_input, const
 		return;
 	}
 	auto donors = predicate_transfer_graph::FindDomainSources(source_input, source_key.Binding());
-	if (!IsSingleBaseKey(donors, source_key.GetReturnType())) {
+	if (!IsSingleScanKey(donors, source_key.GetReturnType())) {
 		return;
 	}
 	auto &donor = donors[0].input.Cast<LogicalGet>();
@@ -569,16 +573,17 @@ void BaseGraphManager::AddCTEReceiverEdges(LogicalComparisonJoin &join) {
 			// A reference exposes a superset of the consumer keys from its definition.
 			// Follow only identity-valued keys and keep every edge out of that source one-way.
 			bool crossed_cte = ResolveCTEDonor(table_operator_manager, donors, from.GetReturnType());
-			if (!IsSingleBaseKey(donors, from.GetReturnType())) {
+			if (!IsSingleScanKey(donors, from.GetReturnType(), true)) {
 				continue;
 			}
+			const bool materialized = donors.front().input.type == LogicalOperatorType::LOGICAL_CHUNK_GET;
 			auto *source = FindFilterVertex(table_operator_manager, donors.front());
 			if (!source) {
 				continue;
 			}
 			for (auto &ref : predicate_transfer_graph::FindCTEFilterTargets(*join.children[1 - side], to.Binding())) {
 				if ((ref.input.type != LogicalOperatorType::LOGICAL_CTE_REF &&
-				     !(crossed_cte && ref.input.type == LogicalOperatorType::LOGICAL_GET)) ||
+				     !((crossed_cte || materialized) && ref.input.type == LogicalOperatorType::LOGICAL_GET)) ||
 				    !IsHashEndpoint(ref, from.GetReturnType())) {
 					continue;
 				}
@@ -605,7 +610,7 @@ void BaseGraphManager::AddDomainEdge(LogicalOperator &source_input, const BoundC
                                      LogicalOperator &target_input, const BoundColumnRefExpression &target_key, bool null_safe) {
 	auto targets = predicate_transfer_graph::FindPredicateTargets(target_input, target_key.Binding());
 	auto type = source_key.GetReturnType();
-	if (!IsSingleBaseKey(targets, type)) {
+	if (!IsSingleScanKey(targets, type)) {
 		return;
 	}
 	auto &scan = targets.front().input.Cast<LogicalGet>();
@@ -625,7 +630,7 @@ void BaseGraphManager::AddDomainEdge(LogicalOperator &source_input, const BoundC
 	auto donors = predicate_transfer_graph::FindDomainSources(source_input, source_key.Binding(),
 	                                                          full_group || ContainsJoin(target_input));
 	ResolveCTEDonor(table_operator_manager, donors, type);
-	if (!IsSingleBaseKey(donors, type)) {
+	if (!IsSingleScanKey(donors, type, true)) {
 		return;
 	}
 	auto &donor = donors.front();

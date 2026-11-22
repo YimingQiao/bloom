@@ -374,6 +374,11 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 		Trace(*op.children[1], binding, through_union, targets, projections, mode);
 		return;
 	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+		if (op.Cast<LogicalAnyJoin>().join_type == JoinType::LEFT || op.Cast<LogicalAnyJoin>().join_type == JoinType::RIGHT) {
+			auto preserved = op.Cast<LogicalAnyJoin>().join_type == JoinType::LEFT ? 0 : 1;
+			Trace(*op.children[preserved], binding, through_union, targets, projections, mode);
+			return;
+		}
 		if (op.Cast<LogicalAnyJoin>().join_type != JoinType::INNER) {
 			return;
 		}
