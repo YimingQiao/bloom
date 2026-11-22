@@ -1096,12 +1096,7 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 			vector<DirectFilterInfo> pushed;
 			bool has_residual = false;
 			for (auto &filter : cascade_filters_[table_id]) {
-				if (filter.bindings.size() != 1) {
-					has_residual = true;
-					continue;
-				}
-				auto binding = filter.bindings.front();
-				if (scan && ScannerFilterSet::GetPushdownType(*scan, binding)) {
+				if (scan && ScannerFilterSet::CanPushdown(*scan, filter.bindings)) {
 					pushed.push_back({filter.bindings, filter.filter});
 				} else {
 					has_residual = true;

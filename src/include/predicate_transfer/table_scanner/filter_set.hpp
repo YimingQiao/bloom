@@ -30,7 +30,8 @@ public:
 	static LogicalGet *GetPushdownScan(LogicalOperator &plan);
 	//! Type of a matching non-virtual scan column, or nullptr if it cannot receive the filter.
 	static const LogicalType *GetPushdownType(const LogicalGet &get, ColumnBinding binding);
-	void Pushdown(LogicalOperator &plan);
+	static bool CanPushdown(LogicalGet &get, const vector<ColumnBinding> &bindings);
+	void Pushdown(unique_ptr<LogicalOperator> &plan);
 	void Resolve(const vector<ColumnBinding> &output_bindings);
 	void Apply(DataChunk &chunk) const;
 

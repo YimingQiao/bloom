@@ -5,6 +5,9 @@
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+
 #include <algorithm>
 
 namespace duckdb {
@@ -64,29 +67,51 @@ const LogicalType *ScannerFilterSet::GetPushdownType(const LogicalGet &get, Colu
 	return &get.GetColumnType(column_ids[pos]);
 }
 
-void ScannerFilterSet::Pushdown(LogicalOperator &plan) {
+bool ScannerFilterSet::CanPushdown(LogicalGet &get, const vector<ColumnBinding> &bindings) {
+	auto exposed = get.GetColumnBindings();
+	return !bindings.empty() && std::all_of(bindings.begin(), bindings.end(), [&](const ColumnBinding &binding) {
+		return GetPushdownType(get, binding) && (bindings.size() == 1 || std::find(exposed.begin(), exposed.end(), binding) != exposed.end());
+	});
+}
+
+void ScannerFilterSet::Pushdown(unique_ptr<LogicalOperator> &plan) {
 	if (entries_.empty()) {
 		return;
 	}
 
-	auto scan = GetPushdownScan(plan);
+	auto scan = GetPushdownScan(*plan);
 	if (!scan) {
 		return;
 	}
 
+	auto composite = make_uniq<LogicalFilter>();
 	auto pushed_end = std::remove_if(entries_.begin(), entries_.end(), [&](Entry &entry) {
-		if (!entry.filter || entry.bindings.size() != 1) {
+		if (!entry.filter || !CanPushdown(*scan, entry.bindings)) {
 			return false;
 		}
-		auto &binding = entry.bindings.front();
-		auto key_type = GetPushdownType(*scan, binding);
-		if (!key_type) {
-			return false;
+		if (entry.bindings.size() == 1) {
+			auto binding = entry.bindings.front();
+			scan->table_filters.PushFilter(binding.column_index,
+			                              RPTTableFilter::MakeOptional(entry.filter, *GetPushdownType(*scan, binding)));
+		} else {
+			vector<unique_ptr<Expression>> keys;
+			for (const auto &binding : entry.bindings) {
+				keys.push_back(make_uniq<BoundColumnRefExpression>(*GetPushdownType(*scan, binding), binding));
+			}
+			composite->expressions.push_back(RPTTableFilter::MakeComposite(entry.filter, std::move(keys)));
 		}
-		scan->table_filters.PushFilter(binding.column_index, RPTTableFilter::MakeOptional(entry.filter, *key_type));
 		return true;
 	});
 	entries_.erase(pushed_end, entries_.end());
+	if (!composite->expressions.empty()) {
+		auto *slot = &plan;
+		while (slot->get() != scan) {
+			slot = &(*slot)->children[0];
+		}
+		composite->children.push_back(std::move(*slot));
+		composite->ResolveOperatorTypes();
+		*slot = std::move(composite);
+	}
 }
 
 void ScannerFilterSet::Resolve(const vector<ColumnBinding> &output_bindings) {

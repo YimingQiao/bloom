@@ -575,7 +575,7 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 	// the filter set; remaining entries stay and will be applied in-memory by
 	// Scan() / Compact() after execution.
 	TryInstallRPTIndexScan(context_, *plan_copy, filters.Entries(), estimated_rows);
-	filters.Pushdown(*plan_copy);
+	filters.Pushdown(plan_copy);
 	auto inject_end = MaterializeClock::now();
 
 	// Step 2: Late materialization — only applies when the table operator
