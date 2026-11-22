@@ -120,37 +120,57 @@ void PruneDependentUnnestDemand(LogicalMaterializedCTE &cte, CTEPredicates &pred
 		return;
 	}
 	auto *op = cte.children[1].get();
+	LogicalOperator *parent = nullptr;
 	while (op->type == LogicalOperatorType::LOGICAL_PROJECTION || op->type == LogicalOperatorType::LOGICAL_FILTER) {
+		parent = op;
 		op = op->children[0].get();
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return;
 	}
 	auto &join = op->Cast<LogicalComparisonJoin>();
-	if (join.conditions.size() != 1 || !join.conditions[0].IsComparison()) {
+	bool mark = join.join_type == JoinType::MARK;
+	if (mark && (!parent || parent->type != LogicalOperatorType::LOGICAL_FILTER ||
+	             std::none_of(parent->expressions.begin(), parent->expressions.end(), [&](const auto &expr) {
+		             return expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+		                    expr->template Cast<BoundColumnRefExpression>().Binding().table_index == join.mark_index;
+	             }))) {
 		return;
 	}
-	auto &cond = join.conditions[0];
-	if ((cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM &&
-	     cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL) ||
-	    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-	    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+	// For IN over a correlated list, the null-safe equality identifies the
+	// list's group. The other condition tests membership within that group.
+	if (join.conditions.size() != (mark ? 2 : 1)) {
 		return;
 	}
+	auto group_key = std::find_if(join.conditions.begin(), join.conditions.end(), [&](auto &c) {
+		return c.IsComparison() && (c.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM ||
+		                            (!mark && c.GetComparisonType() == ExpressionType::COMPARE_EQUAL));
+	});
+	if (group_key == join.conditions.end() || group_key->GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	    group_key->GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+		return;
+	}
+	auto &cond = *group_key;
+	auto skip_projections = [](LogicalOperator *node) {
+		while (node->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		       std::none_of(node->expressions.begin(), node->expressions.end(),
+		                    [](auto &e) { return e->IsVolatile() || e->CanThrow(); })) {
+			node = node->children[0].get();
+		}
+		return node;
+	};
 	for (idx_t side = 0; side < 2; side++) {
-		if ((side ? JoinType::RIGHT : JoinType::LEFT) != join.join_type && join.join_type != JoinType::INNER) {
+		if ((side ? JoinType::RIGHT : JoinType::LEFT) != join.join_type && join.join_type != JoinType::INNER &&
+		    !(mark && side == 0)) {
 			continue;
 		}
 		auto &domain = *op->children[1 - side];
-		if (!IsRuntimeUnnest(domain)) {
+		auto *unnest = skip_projections(&domain);
+		bool table_function = IsRuntimeUnnest(*unnest);
+		if (!table_function && unnest->type != LogicalOperatorType::LOGICAL_UNNEST) {
 			continue;
 		}
-		auto *distinct = domain.children[0].get();
-		while (distinct->type == LogicalOperatorType::LOGICAL_PROJECTION &&
-		       std::none_of(distinct->expressions.begin(), distinct->expressions.end(),
-		                    [](auto &e) { return e->IsVolatile() || e->CanThrow(); })) {
-			distinct = distinct->children[0].get();
-		}
+		auto *distinct = skip_projections(unnest->children[0].get());
 		if (distinct->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 			continue;
 		}
@@ -162,7 +182,7 @@ void PruneDependentUnnestDemand(LogicalMaterializedCTE &cte, CTEPredicates &pred
 		auto row_key = (side ? cond.GetRHS() : cond.GetLHS()).Cast<BoundColumnRefExpression>().Binding();
 		auto domain_key = (side ? cond.GetLHS() : cond.GetRHS()).Cast<BoundColumnRefExpression>().Binding();
 		auto left = FindPredicateTargets(*op->children[side], row_key);
-		auto right = FindPredicateTargets(*domain.children[0], domain_key);
+		auto right = FindPredicateTargets(table_function ? *unnest->children[0] : domain, domain_key);
 		auto *row_scan = op->children[side].get();
 		while (row_scan->type == LogicalOperatorType::LOGICAL_FILTER ||
 		       row_scan->type == LogicalOperatorType::LOGICAL_PROJECTION) {
