@@ -51,8 +51,9 @@ bool ExcitationWorkingSet::UpdateCardinality(idx_t table_id, double cardinality,
 	return reactivated;
 }
 
-void ExcitationWorkingSet::CommitBaseline(idx_t table_id) {
-	baselines_[table_id] = Cardinality(table_id);
+void ExcitationWorkingSet::CommitBaseline(idx_t table_id, double cardinality) {
+	cardinalities_[table_id] = cardinality;
+	baselines_[table_id] = cardinality;
 }
 
 void ExcitationWorkingSet::MarkZero(idx_t table_id) {

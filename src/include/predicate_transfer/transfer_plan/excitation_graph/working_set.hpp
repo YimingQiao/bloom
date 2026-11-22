@@ -27,7 +27,7 @@ public:
 	//! Replaces a table estimate and reactivates it when it crosses the
 	//! excitation threshold relative to its last committed baseline.
 	bool UpdateCardinality(idx_t table_id, double cardinality, double excitation_threshold);
-	void CommitBaseline(idx_t table_id);
+	void CommitBaseline(idx_t table_id, double cardinality);
 	void MarkZero(idx_t table_id);
 
 	bool HasActiveTables() const {

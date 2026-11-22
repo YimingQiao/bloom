@@ -1184,7 +1184,6 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 			break;
 		}
 		materialized_source_count_++;
-		state_.CommitBaseline(table_id);
 		if (bloom_diagnostic_log && source_op) {
 			std::cerr << "  [Bloom-Materialized] source=[" << table_id
 			          << "] name=" << TableOperatorManager::GetTableName(*source_op)
@@ -1199,6 +1198,10 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 
 		auto t_bf = bloom_timing ? SteadyClock::now() : SteadyClock::time_point {};
 		auto effective_candidates = ActivateTables(table_id, informative_candidates);
+		// Compare future estimates against the rows actually used to build the filter.
+		// A cache hit can leave pending filters unapplied to the stored collection.
+		auto exact_count = source_scanner && source_scanner->IsMaterialized() && !source_scanner->NeedsCompaction();
+		state_.CommitBaseline(table_id, exact_count ? source_scanner->Count() : estimated_source_card);
 		double round_bf = bloom_timing ? elapsed_ms(t_bf, SteadyClock::now()) : 0;
 		bf_ms += round_bf;
 		if (effective_candidates.empty()) {
