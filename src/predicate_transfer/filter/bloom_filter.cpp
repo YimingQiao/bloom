@@ -230,6 +230,16 @@ void DuckDBPrefixRangeFilterAdapter::SetValid() {
 	RPTFilter::SetValid();
 }
 
+bool DuckDBPrefixRangeFilterAdapter::SameSingleton(const DuckDBPrefixRangeFilterAdapter &other) const {
+	if (lower_bound_ != upper_bound_ || other.lower_bound_ != lower_bound_ || other.upper_bound_ != upper_bound_) {
+		return false;
+	}
+	// Equal bounds alone do not prove that the key was inserted.
+	vector<Value> left, right;
+	return filter_->TryGetExactValues(left, 1) && other.filter_->TryGetExactValues(right, 1) &&
+	       left.size() == 1 && right.size() == 1 && left.front() == right.front();
+}
+
 size_t DuckDBPrefixRangeFilterAdapter::Hash() const {
 	auto hash = std::hash<int64_t> {}(lower_bound_);
 	return hash ^ (std::hash<int64_t> {}(upper_bound_) + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U));

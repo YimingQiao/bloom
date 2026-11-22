@@ -271,6 +271,8 @@ public:
 	}
 	string ToString() const override;
 
+	bool SameSingleton(const DuckDBPrefixRangeFilterAdapter &other) const;
+
 	PrefixRangeFilter &GetPrefixRangeFilter() {
 		return *filter_;
 	}

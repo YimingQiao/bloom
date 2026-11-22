@@ -479,12 +479,18 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 
 		auto &dest_filters = cascade_filters_[activation.edge->destination];
 		bool subsumed = false;
+		auto prefix = dynamic_cast<DuckDBPrefixRangeFilterAdapter *>(activation.filter.get());
 		for (auto it = dest_filters.begin(); it != dest_filters.end();) {
 			// Result-expression containment proves filter
 			// containment only for exact filters, not Bloom acceptance domains.
 			if (it->bindings != activation.sorted_dst || (!it->filter->IsExact() || !activation.filter->IsExact())) {
 				++it;
 				continue;
+			}
+			auto prior_prefix = dynamic_cast<DuckDBPrefixRangeFilterAdapter *>(it->filter.get());
+			if (prefix && prior_prefix && prefix->SameSingleton(*prior_prefix)) {
+				subsumed = true;
+				break;
 			}
 			const bool new_implies_old = state_.Lineage().ImpliesCached(activation.snapshot, it->lineage);
 			const bool old_implies_new = state_.Lineage().ImpliesCached(it->lineage, activation.snapshot);
