@@ -6,6 +6,6 @@
 namespace duckdb {
 
 void OptimizePostTransferJoins(Optimizer &optimizer, LogicalOperator &plan,
-                               reference_set_t<LogicalOperator> &updated, bool log_steps);
+                               const reference_set_t<LogicalOperator> &transfer_inputs, bool log_steps);
 
 } // namespace duckdb

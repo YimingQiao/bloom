@@ -80,49 +80,24 @@ void RestoreInputs(unique_ptr<LogicalOperator> &op, SavedInputs &inputs, bool le
 
 using PostTransferStats = reference_map_t<LogicalOperator, RelationStats>;
 
-optional_ptr<const RelationStats> RefreshStats(LogicalOperator &op, ClientContext &context,
-                                               reference_set_t<LogicalOperator> &updated, PostTransferStats &stats) {
-	vector<reference<const RelationStats>> children;
-	bool changed_input = false;
-	for (auto &child : op.children) {
-		auto child_stats = RefreshStats(*child, context, updated, stats);
-		if (child_stats) {
-			children.emplace_back(*child_stats);
-		}
-		changed_input |= updated.count(*child) != 0;
+void SetStatsCardinality(RelationStats &stats, idx_t rows) {
+	stats.cardinality = rows;
+	for (auto &column : stats.columns) {
+		auto &distinct = column.distinct_count.distinct_count;
+		distinct = MinValue(distinct, rows);
 	}
-	auto result = RelationStatisticsHelper::ExtractOperatorStats(op, context, children);
-	if (!result || !result->stats_initialized || !result->MatchesBindings(op.GetColumnBindings())) {
-		return nullptr;
-	}
-	if (updated.count(op)) {
-		// Only transfer inputs override the native row count. Keep column estimates
-		// within the surviving row count before passing them to DuckDB.
-		result->cardinality = op.estimated_cardinality;
-		for (auto &column : result->columns) {
-			auto &distinct = column.distinct_count.distinct_count;
-			distinct = MinValue(distinct, result->cardinality);
-		}
-	} else if (changed_input) {
-		op.SetEstimatedCardinality(result->cardinality);
-		updated.insert(op);
-	}
-	return stats.emplace(op, std::move(*result)).first->second;
 }
 
-void OptimizeRegions(Optimizer &optimizer, LogicalOperator &plan, const reference_set_t<LogicalOperator> &updated,
-                     const PostTransferStats &stats, bool log_steps) {
-	for (auto &child : plan.children) {
-		OptimizeRegions(optimizer, *child, updated, stats, log_steps);
-	}
+bool OptimizeRegion(Optimizer &optimizer, LogicalOperator &plan, const reference_set_t<LogicalOperator> &updated,
+                    const PostTransferStats &stats, bool log_steps) {
 	// These parents establish their own output schema using bound columns.
 	if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION &&
 	    plan.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-		return;
+		return false;
 	}
 	auto &root = plan.children[0];
 	if (!CanChangeJoin(*root)) {
-		return;
+		return false;
 	}
 	bool positional = false;
 	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](unique_ptr<Expression> *expr) {
@@ -133,30 +108,33 @@ void OptimizeRegions(Optimizer &optimizer, LogicalOperator &plan, const referenc
 		}
 	});
 	if (positional) {
-		return;
+		return false;
 	}
 	const bool inner = IsInnerRegion(*root);
 	vector<unique_ptr<LogicalOperator> *> inputs;
 	CollectInputs(*root, inner, inputs);
 	if (std::none_of(inputs.begin(), inputs.end(), [&](auto slot) { return updated.count(**slot); })) {
-		return;
+		return false;
 	}
 	const bool reorder = inner && inputs.size() > 2 && !optimizer.OptimizerDisabled(OptimizerType::JOIN_ORDER) &&
 	                     std::all_of(inputs.begin(), inputs.end(), [&](auto slot) { return stats.count(**slot); });
 	const bool orient = !optimizer.OptimizerDisabled(OptimizerType::BUILD_SIDE_PROBE_SIDE);
 	if (!reorder && !orient) {
-		return;
+		return false;
 	}
 	root->ResolveOperatorTypes();
 	for (auto slot : inputs) {
 		if ((*slot)->types.empty() || (*slot)->types.size() != (*slot)->GetColumnBindings().size()) {
-			return;
+			return false;
 		}
 	}
 	if (log_steps) {
-		fprintf(stderr, "[Bloom-PostTransfer] inputs=%llu join_order=%d build_probe=%d\n",
-		        static_cast<unsigned long long>(inputs.size()), reorder, orient);
+		fprintf(stderr, "[Bloom-PostTransfer] inputs=%llu join_order=%d build_probe=%d join=%s left=%s right=%s\n",
+		        static_cast<unsigned long long>(inputs.size()), reorder, orient,
+		        JoinTypeToString(root->Cast<LogicalComparisonJoin>().join_type).c_str(),
+		        root->children[0]->GetName().c_str(), root->children[1]->GetName().c_str());
 	}
+	const auto prior_rows = root->has_estimated_cardinality ? optional_idx(root->estimated_cardinality) : optional_idx();
 	SavedInputs originals;
 	JoinOrderOptimizer order(optimizer.context);
 	for (auto slot : inputs) {
@@ -188,18 +166,54 @@ void OptimizeRegions(Optimizer &optimizer, LogicalOperator &plan, const referenc
 	RestoreInputs(root, originals, false);
 	D_ASSERT(originals.empty());
 	root->ResolveOperatorTypes();
+	return reorder && root->has_estimated_cardinality &&
+	       (!prior_rows.IsValid() || prior_rows.GetIndex() != root->estimated_cardinality);
+}
+
+optional_ptr<const RelationStats> OptimizeRegions(Optimizer &optimizer, LogicalOperator &op,
+                                                   reference_set_t<LogicalOperator> &updated, PostTransferStats &stats,
+                                                   bool log_steps) {
+	vector<reference<const RelationStats>> children;
+	for (auto &child : op.children) {
+		auto child_stats = OptimizeRegions(optimizer, *child, updated, stats, log_steps);
+		if (child_stats) {
+			children.emplace_back(*child_stats);
+		}
+	}
+	// Extract column statistics before the join inputs can be reordered.
+	auto result = RelationStatisticsHelper::ExtractOperatorStats(op, optimizer.context, children);
+	bool reestimated = OptimizeRegion(optimizer, op, updated, stats, log_steps);
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && (reestimated || updated.count(*op.children[0]))) {
+		op.SetEstimatedCardinality(op.children[0]->estimated_cardinality);
+		updated.insert(op);
+		if (log_steps) {
+			fprintf(stderr, "[Bloom-PostTransfer] projection rows=%llu\n", static_cast<unsigned long long>(op.estimated_cardinality));
+		}
+	}
+	if (!result || !result->stats_initialized || !result->MatchesBindings(op.GetColumnBindings())) {
+		return nullptr;
+	}
+	// Keep DuckDB's plan cardinality at boundaries such as joins and aggregates.
+	// The generic stats extractor also provides column stats, but its join row
+	// estimate is just the larger input and is unsuitable for reorientation.
+	if (op.has_estimated_cardinality) {
+		SetStatsCardinality(*result, op.estimated_cardinality);
+	} else if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return nullptr;
+	}
+	return stats.emplace(op, std::move(*result)).first->second;
 }
 
 } // namespace
 
-void OptimizePostTransferJoins(Optimizer &optimizer, LogicalOperator &plan, reference_set_t<LogicalOperator> &updated,
+void OptimizePostTransferJoins(Optimizer &optimizer, LogicalOperator &plan, const reference_set_t<LogicalOperator> &transfer_inputs,
                                bool log_steps) {
 	if (optimizer.OptimizerDisabled(OptimizerType::JOIN_ORDER) &&
 	    optimizer.OptimizerDisabled(OptimizerType::BUILD_SIDE_PROBE_SIDE)) {
 		return;
 	}
 	PostTransferStats stats;
-	RefreshStats(plan, optimizer.context, updated, stats);
+	auto updated = transfer_inputs;
 	OptimizeRegions(optimizer, plan, updated, stats, log_steps);
 }
 
