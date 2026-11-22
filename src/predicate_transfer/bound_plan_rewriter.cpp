@@ -30,6 +30,7 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_dependent_join.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -792,6 +793,87 @@ static void RestrictOuterMembershipInput(LogicalOperator &op) {
 	auto filter = make_uniq<LogicalFilter>(predicate.Copy());
 	filter->children.push_back(std::move(join.children[0]));
 	join.children[0] = std::move(filter);
+}
+
+// (A x B) SEMI JOIN C on both keys can join through the distinct pairs in C.
+// Each qualifying A/B pair occurs once per original pair, even if C has duplicates.
+void FactorMembershipProducts(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+	if (op->type >= LogicalOperatorType::LOGICAL_INSERT || op->type == LogicalOperatorType::LOGICAL_SECURE_VIEW ||
+	    op->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+		return;
+	}
+	for (auto &child : op->children) {
+		FactorMembershipProducts(context, child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &semi = op->Cast<LogicalComparisonJoin>();
+	if ((semi.join_type != JoinType::SEMI && semi.join_type != JoinType::RIGHT_SEMI) || semi.conditions.size() != 2) {
+		return;
+	}
+	const bool reversed = semi.join_type == JoinType::RIGHT_SEMI;
+	auto &kept = semi.children[reversed ? 1 : 0];
+	auto &membership = semi.children[reversed ? 0 : 1];
+	if (kept->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+		return;
+	}
+	auto &product = *kept;
+	auto left = product.children[0]->GetColumnBindings();
+	auto right = product.children[1]->GetColumnBindings();
+	auto pairs = membership->GetColumnBindings();
+	if (pairs.size() != 2 || static_cast<double>(product.children[0]->EstimateCardinality(context)) *
+	                             product.children[1]->EstimateCardinality(context) <= membership->EstimateCardinality(context)) {
+		return;
+	}
+	JoinCondition *from_left = nullptr, *from_right = nullptr;
+	vector<unique_ptr<Expression>> keys;
+	for (auto &cond : semi.conditions) {
+		if (!cond.IsComparison() || (cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+		    cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+		    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+		    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto &probe = (reversed ? cond.GetRHS() : cond.GetLHS()).Cast<BoundColumnRefExpression>();
+		auto &key = (reversed ? cond.GetLHS() : cond.GetRHS()).Cast<BoundColumnRefExpression>();
+		if (probe.Depth() || key.Depth() || !key.GetReturnType().IsIntegral() ||
+		    probe.GetReturnType() != key.GetReturnType() || std::find(pairs.begin(), pairs.end(), key.Binding()) == pairs.end() ||
+		    (!keys.empty() && keys[0]->Equals(key))) {
+			return;
+		}
+		if (std::find(left.begin(), left.end(), probe.Binding()) != left.end()) {
+			from_left = &cond;
+		} else if (std::find(right.begin(), right.end(), probe.Binding()) != right.end()) {
+			from_right = &cond;
+		}
+		keys.push_back(key.Copy());
+	}
+	if (!from_left || !from_right) {
+		return;
+	}
+	if (reversed) {
+		from_left->Swap();
+		from_right->Swap();
+	}
+	auto distinct = make_uniq<LogicalDistinct>(std::move(keys), DistinctType::DISTINCT);
+	distinct->children.push_back(std::move(membership));
+	auto link = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+	link->conditions.emplace_back(from_right->GetRHS().Copy(), from_right->GetLHS().Copy(), from_right->GetComparisonType());
+	link->children.push_back(std::move(distinct));
+	link->children.push_back(std::move(product.children[1]));
+	auto result = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+	result->conditions.push_back(std::move(*from_left));
+	result->children.push_back(std::move(product.children[0]));
+	result->children.push_back(std::move(link));
+	for (idx_t i = 0; i < right.size(); ++i) {
+		result->right_projection_map.emplace_back(pairs.size() + i);
+	}
+	if (semi.has_estimated_cardinality) {
+		result->SetEstimatedCardinality(semi.estimated_cardinality);
+	}
+	result->ResolveOperatorTypes();
+	op = LogicalJoin::PromoteJoinSide(std::move(result), std::move(reversed ? semi.right_projection_map : semi.left_projection_map));
 }
 
 // Before decorrelation, a subquery can still refer to columns in its parent.

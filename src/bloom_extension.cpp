@@ -300,6 +300,9 @@ void BloomOptimizerExtension::Optimize(OptimizerExtensionInput &input, unique_pt
 
 	PredicateTransferOptimizer optimizer(input.optimizer, input.context, config);
 	plan = optimizer.Optimize(std::move(plan));
+	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ORDER)) {
+		FactorMembershipProducts(input.context, plan);
+	}
 	if (input.context.config.enable_profiler || config.log_transfer_steps) {
 		const auto &debug_info = optimizer.GetDebugInfo();
 		if (!debug_info.empty()) {
