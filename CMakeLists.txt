@@ -33,6 +33,7 @@ set(EXTENSION_SOURCES
     src/predicate_transfer/cte_filter_pushdown.cpp
     src/predicate_transfer/join_graph/filter_target.cpp
     src/predicate_transfer/materialized_cte_lifter.cpp
+    src/predicate_transfer/outer_join_preaggregation.cpp
     src/predicate_transfer/bound_plan_rewriter.cpp
     src/predicate_transfer/count_domain.cpp
     src/predicate_transfer/grouped_order_optimizer.cpp
