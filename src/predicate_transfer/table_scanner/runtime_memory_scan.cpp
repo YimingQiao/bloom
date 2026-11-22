@@ -30,7 +30,6 @@ struct RuntimeMemoryGlobal : GlobalTableFunctionState {
 struct RuntimeMemoryLocal : LocalTableFunctionState {
 	ColumnDataLocalScanState scan;
 	vector<pair<idx_t, unique_ptr<TableFilterState>>> filters;
-	SelectionVector selection {STANDARD_VECTOR_SIZE};
 };
 
 unique_ptr<GlobalTableFunctionState> InitMemory(ClientContext &, TableFunctionInitInput &input) {
@@ -75,18 +74,17 @@ void ScanMemory(ClientContext &, TableFunctionInput &input, DataChunk &out) {
 		}
 		auto size = out.size();
 		auto count = size;
-		for (idx_t i = 0; i < count; i++) {
-			local.selection.set_index(i, i);
-		}
+		// An unset selection means all rows. Filters may rebind it to a buffer sized for this chunk.
+		SelectionVector selection;
 		for (auto &entry : local.filters) {
-			ColumnSegment::FilterSelection(local.selection, out.data[entry.first], *entry.second, size, count);
+			ColumnSegment::FilterSelection(selection, out.data[entry.first], *entry.second, size, count);
 			if (!count) {
 				break;
 			}
 		}
 		if (count) {
 			if (count != size) {
-				out.Slice(local.selection, count);
+				out.Slice(selection, count);
 			}
 			return;
 		}
