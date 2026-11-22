@@ -794,6 +794,16 @@ static void RestrictOuterMembershipInput(LogicalOperator &op) {
 	join.children[0] = std::move(filter);
 }
 
+// Before decorrelation, a subquery can still refer to columns in its parent.
+// DuckDB's unused-column pass expects those dependencies to be explicit.
+static bool HasBoundSubquery(LogicalOperator &op) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		found |= (*expr)->HasSubquery();
+	});
+	return found || std::any_of(op.children.begin(), op.children.end(), [](auto &child) { return HasBoundSubquery(*child); });
+}
+
 // General relational rewrites that do not require the SSPT graph or its filters.
 // These rules need the original bound operators, before DuckDB optimizes them.
 static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -843,7 +853,7 @@ static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOpe
 	    Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ELIMINATION)) {
 		return;
 	}
-	if (!HasUnusedGroupCTE(*plan) || plan->HasVolatileExpressions()) {
+	if (!HasUnusedGroupCTE(*plan) || plan->HasVolatileExpressions() || HasBoundSubquery(*plan)) {
 		return;
 	}
 	Optimizer optimizer(input.binder, input.context);

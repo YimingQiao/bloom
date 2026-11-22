@@ -2,6 +2,7 @@
 #include "duckdb/common/types/column/column_data_scan_states.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
+#include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 
 namespace duckdb {
@@ -98,6 +99,10 @@ unique_ptr<LogicalOperator> MakeRuntimeMemoryGet(TableIndex index, const vector<
                                                 vector<idx_t> positions, shared_ptr<ColumnDataCollection> rows,
                                                 shared_ptr<DynamicTableFilterSet> filters) {
 	TableFunction scan("bloom_memory_scan", {}, ScanMemory, nullptr, InitMemory, InitMemoryLocal);
+	scan.cardinality = [](ClientContext &, const FunctionData *bind) {
+		auto count = bind->Cast<RuntimeMemoryData>().rows->Count();
+		return make_uniq<NodeStatistics>(count, count);
+	};
 	scan.projection_pushdown = true;
 	scan.filter_pushdown = true;
 	vector<Identifier> names;
