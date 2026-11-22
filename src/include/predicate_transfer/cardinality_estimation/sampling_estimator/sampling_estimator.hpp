@@ -16,8 +16,8 @@ public:
 	double FilterTimeMS() const override {
 		return filter_time_ms_;
 	}
-	void Forget(const LogicalOperator &op) override {
-		samples_.Forget(op);
+	vector<column_t> ReleaseSample(const LogicalOperator &op) override {
+		return samples_.ReleaseSample(op);
 	}
 	idx_t MemoryUsage() const override {
 		return samples_.MemoryUsage();

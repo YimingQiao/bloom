@@ -246,8 +246,7 @@ void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id,
 	if (state_.HasCardinality(source_table_id)) {
 		estimated_rows = static_cast<idx_t>(state_.Cardinality(source_table_id));
 	}
-	executor_.EnsureMaterialized(*op, required, estimated_rows, reserve_collection);
-	estimator_->Forget(*op);
+	executor_.EnsureMaterialized(*op, required, estimated_rows, reserve_collection, estimator_->ReleaseSample(*op));
 }
 
 // Each term tests one source domain against one receiver column. Combining the

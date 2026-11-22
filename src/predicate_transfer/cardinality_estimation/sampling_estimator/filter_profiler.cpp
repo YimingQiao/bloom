@@ -3,6 +3,9 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+
 #include <chrono>
 #include <algorithm>
 #include <limits>
@@ -54,6 +57,13 @@ idx_t SampleFilterProfiler::Evaluate(const Expression *expression, const Scanner
 	unique_ptr<ExpressionExecutor> executor;
 	if (expression) {
 		observation.expression = expression->Copy();
+		ExpressionIterator::VisitExpression<BoundReferenceExpression>(
+		    *expression, [&](const BoundReferenceExpression &ref) {
+			    if (std::find(observation.columns.begin(), observation.columns.end(), ref.Index()) ==
+			        observation.columns.end()) {
+				    observation.columns.push_back(ref.Index());
+			    }
+		    });
 		executor = make_uniq<ExpressionExecutor>(context_, *expression);
 	} else {
 		observation.runtime_filter = filter->filter;

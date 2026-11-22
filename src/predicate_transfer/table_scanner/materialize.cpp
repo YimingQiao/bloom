@@ -551,7 +551,8 @@ static void CopyLiveScanFilters(LogicalOperator &source, LogicalOperator &copy) 
 	}
 }
 void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx estimated_rows,
-                                       const std::function<bool(idx_t)> &reserve_collection) {
+                                       const std::function<bool(idx_t)> &reserve_collection,
+                                       const vector<column_t> &scan_filter_order) {
 	auto total_start = MaterializeClock::now();
 	auto log_timing = LogEnabled();
 	// Already-materialized CHUNK_GET leaves are set up in the constructor;
@@ -653,6 +654,25 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 		output_bindings_ = plan_copy->GetColumnBindings();
 	}
 
+	// Filter projection indices may change during column pruning. Resolve the
+	// profiled storage columns against the final private scan.
+	if (scan_filter_order.size() > 1) {
+		auto *scan = ScannerFilterSet::GetPushdownScan(*plan_copy);
+		if (scan && scan->table_filters.FilterCount() > 1) {
+			vector<ProjectionIndex> order;
+			for (auto column : scan_filter_order) {
+				for (auto &entry : scan->table_filters) {
+					auto &id = scan->GetColumnIds()[entry.GetIndex().GetIndex()];
+					if (!id.IsVirtualColumn() && !id.IsPushdownExtract() && id.GetPrimaryIndex() == column) {
+						order.push_back(entry.GetIndex());
+					}
+				}
+			}
+			if (order.size() == scan->table_filters.FilterCount()) {
+				scan->table_filters.initial_order = std::move(order);
+			}
+		}
+	}
 	auto late_materialization_end = MaterializeClock::now();
 
 	if (log_timing) {

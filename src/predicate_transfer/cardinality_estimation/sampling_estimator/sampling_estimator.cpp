@@ -654,8 +654,20 @@ idx_t SamplingCardinalityEstimator::EstimateOnSample(TableSampleManager::Entry &
 		}
 		survivors = sample.profiler->Count(active);
 		if (config_.filter_cost_rows_per_ms > 0) {
-			filter_time_ms_ = sample.profiler->EstimateEvaluationNS(active, nullptr) * double(sample.total_rows) /
-			                  double(sample.sampled_rows) / 1e6;
+			vector<idx_t> order;
+			filter_time_ms_ = sample.profiler->EstimateEvaluationNS(active, active.size() > 1 ? &order : nullptr) *
+			                  double(sample.total_rows) / double(sample.sampled_rows) / 1e6;
+			sample.scan_filter_order.clear();
+			for (auto id : order) {
+				const auto &cols = sample.profiler->Observations()[id].columns;
+				if (cols.size() == 1) {
+					auto column = sample.needed_storage_columns[cols.front()];
+					if (std::find(sample.scan_filter_order.begin(), sample.scan_filter_order.end(), column) ==
+					    sample.scan_filter_order.end()) {
+						sample.scan_filter_order.push_back(column);
+					}
+				}
+			}
 		}
 		if (LogEnabled()) {
 			sample.profiler->Log(sample.table_name, active);

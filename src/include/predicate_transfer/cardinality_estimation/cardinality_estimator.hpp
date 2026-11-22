@@ -20,8 +20,9 @@ public:
 	virtual double FilterTimeMS() const {
 		return 0;
 	}
-	//! Discard base-snapshot observations after actual materialization.
-	virtual void Forget(const LogicalOperator &op) {
+	//! Release the base sample and return its profiled storage-column order, if available.
+	virtual vector<column_t> ReleaseSample(const LogicalOperator &op) {
+		return {};
 	}
 	//! Memory retained by query-local samples and their filtered views.
 	virtual idx_t MemoryUsage() const = 0;

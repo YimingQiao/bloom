@@ -71,7 +71,7 @@ It multiplies each filter's measured per-row cost by the estimated rows reaching
 that filter. Intersections of the observed pass bitmaps preserve correlations.
 For up to 16 filters it computes the lowest estimated cost over all orders.
 For larger sets it greedily chooses the lowest cost per additional row rejected.
-This order is used for scoring. DuckDB controls the actual scan order.
+The profile also seeds the initial filter order of private materialization scans when all scan filter columns can be matched. DuckDB continues to adapt their order during execution.
 
 The estimate covers predicate evaluation. Acquisition, decoding, bitmap
 bookkeeping and output materialization are excluded. A new materialized

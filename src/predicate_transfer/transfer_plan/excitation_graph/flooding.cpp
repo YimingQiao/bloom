@@ -744,7 +744,7 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 			if (executor_.IsMaterialized(*op)) {
 				executor_.Remove(*op);
 			}
-			estimator_->Forget(*op);
+			estimator_->ReleaseSample(*op);
 			vector<DirectFilterInfo> direct;
 			for (auto &filter : cascade_filters_[table]) {
 				direct.push_back({filter.bindings, filter.filter});
