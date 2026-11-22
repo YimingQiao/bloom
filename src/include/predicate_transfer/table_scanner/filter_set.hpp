@@ -23,7 +23,8 @@ public:
 	};
 
 	void Add(ColumnBinding binding, shared_ptr<RPTFilter> filter, size_t identity_hash);
-	void Add(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter, size_t identity_hash);
+	void Add(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter, size_t identity_hash,
+	         const RPTFilter *replaces = nullptr);
 
 	size_t Fingerprint() const;
 	//! Scan reachable without moving a filter across a value/layout boundary.

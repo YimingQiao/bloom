@@ -214,6 +214,8 @@ private:
 class DuckDBBloomFilterAdapter : public RPTFilter {
 public:
 	DuckDBBloomFilterAdapter(ClientContext &context_p, const BloomFilterConfig &config, uint32_t est_num_rows);
+	DuckDBBloomFilterAdapter(ClientContext &context, const DuckDBBloomFilterAdapter &left,
+	                         const DuckDBBloomFilterAdapter &right);
 
 public:
 	int Lookup(DataChunk &chunk, const vector<idx_t> &bound_cols_applied, SelectionVector &results,

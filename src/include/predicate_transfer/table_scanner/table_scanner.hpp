@@ -36,7 +36,8 @@ public:
 	                 const vector<column_t> &scan_filter_order = {});
 
 	void AddFilter(ColumnBinding binding, shared_ptr<RPTFilter> filter, size_t identity_hash = 0);
-	void AddFilter(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter, size_t identity_hash = 0);
+	void AddFilter(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter, size_t identity_hash = 0,
+	               const RPTFilter *replaces = nullptr);
 	size_t FilterStateFingerprint() const;
 
 	void InitScanChunk(DataChunk &chunk) const;

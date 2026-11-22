@@ -36,8 +36,8 @@ void TableScanner::AddFilter(ColumnBinding binding, shared_ptr<RPTFilter> filter
 }
 
 void TableScanner::AddFilter(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter,
-                             size_t identity_hash) {
-	filters_.Add(bindings, std::move(filter), identity_hash);
+                             size_t identity_hash, const RPTFilter *replaces) {
+	filters_.Add(bindings, std::move(filter), identity_hash, replaces);
 	if (materialization_.IsMaterialized()) {
 		filters_.Resolve(materialization_.GetOutputBindings());
 	}

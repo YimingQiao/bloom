@@ -106,6 +106,14 @@ DuckDBBloomFilterAdapter::DuckDBBloomFilterAdapter(ClientContext &context_p, con
 	memory_usage_ = 64 + BloomFilter::GetNumberOfSectors(est_num_rows) * sizeof(uint64_t);
 }
 
+DuckDBBloomFilterAdapter::DuckDBBloomFilterAdapter(ClientContext &context, const DuckDBBloomFilterAdapter &left,
+                                                   const DuckDBBloomFilterAdapter &right)
+    : memory_usage_(MaxValue(left.MemoryUsage(), right.MemoryUsage())) {
+	D_ASSERT(left.IsValid() && right.IsValid());
+	bf_.InitializeIntersection(context, left.bf_, right.bf_);
+	SetValid();
+}
+
 int DuckDBBloomFilterAdapter::Lookup(DataChunk &chunk, const vector<idx_t> &bound_cols_applied,
                                      SelectionVector &results, size_t &result_count) const {
 	int count = static_cast<int>(chunk.size());

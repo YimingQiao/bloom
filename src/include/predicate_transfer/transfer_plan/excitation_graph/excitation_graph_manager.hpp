@@ -110,6 +110,8 @@ private:
 	struct CascadeFilter {
 		vector<ColumnBinding> bindings; // size 1 = single column, N = composite key
 		shared_ptr<RPTFilter> filter;
+		//! Physical conjunction for this binding. Empty when a newer entry includes this probe.
+		shared_ptr<RPTFilter> probe;
 		LineageTracker::Snapshot lineage;    // immutable result lineage
 		LineageTracker::Snapshot acceptance; // actual predicate, including Bloom false positives
 		bool lineage_recorded = false;

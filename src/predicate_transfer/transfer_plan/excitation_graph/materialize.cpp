@@ -1,5 +1,6 @@
 #include "predicate_transfer/transfer_plan/excitation_graph/excitation_graph_manager.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
+#include "predicate_transfer/filter/bloom_filter.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
@@ -147,7 +148,9 @@ void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 		auto &direct = direct_filters_[table_id];
 		direct.reserve(cascade_filters.size());
 		for (auto &cf : cascade_filters) {
-			direct.push_back({cf.bindings, cf.filter});
+			if (cf.probe) {
+				direct.push_back({cf.bindings, cf.probe});
+			}
 		}
 	}
 }
@@ -238,7 +241,9 @@ void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id,
 			for (auto &b : acc.bindings) {
 				required.insert(b);
 			}
-			executor_.AttachFilterToScanner(*op, acc.bindings, acc.filter);
+			if (acc.probe) {
+				executor_.AttachFilterToScanner(*op, acc.bindings, acc.probe);
+			}
 		}
 	}
 
@@ -535,11 +540,33 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 			cf.acceptance = found->second;
 		}
 		cf.lineage = std::move(activation.snapshot);
-		dest_filters.push_back(std::move(cf));
-		auto *dest_op = table_operator_manager.GetTableOperator(activation.edge->destination);
-		if (dest_op) {
-			executor_.AttachFilterToScanner(*dest_op, activation.sorted_dst, activation.filter, filter_identity);
+		cf.probe = activation.filter;
+		shared_ptr<RPTFilter> replaced;
+		auto bloom = dynamic_cast<DuckDBBloomFilterAdapter *>(cf.probe.get());
+		if (bloom && !table_operator_manager.IsRuntimeCTEInput(activation.edge->destination)) {
+			for (auto &prior : dest_filters) {
+				auto other = dynamic_cast<DuckDBBloomFilterAdapter *>(prior.probe.get());
+				if (!other || prior.bindings != cf.bindings) {
+					continue;
+				}
+				const auto bytes = MaxValue(bloom->MemoryUsage(), other->MemoryUsage());
+				if (FitsMemoryBudget(RetainedMemoryUsage(), bytes)) {
+					cf.probe = make_shared_ptr<DuckDBBloomFilterAdapter>(context, *other, *bloom);
+					// Originals remain available for lineage and sharing. Only the latest
+					// intersection occupies additional memory for this receiver.
+					auto previous_bytes = prior.probe == prior.filter ? 0 : other->MemoryUsage();
+					filter_memory_used_ = SaturatingAdd(filter_memory_used_ - previous_bytes, bytes);
+					replaced = std::move(prior.probe);
+				}
+				break;
+			}
 		}
+		auto *dest_op = table_operator_manager.GetTableOperator(activation.edge->destination);
+		auto *scanner = dest_op ? executor_.Find(*dest_op) : nullptr;
+		if (scanner) {
+			scanner->AddFilter(cf.bindings, cf.probe, filter_identity, replaced.get());
+		}
+		dest_filters.push_back(std::move(cf));
 		equality_domains_.MarkApplied(activation.sorted_dst.front(), domain_observation);
 		effective.push_back(activation.edge);
 	}

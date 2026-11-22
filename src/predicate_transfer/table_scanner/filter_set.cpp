@@ -16,7 +16,17 @@ void ScannerFilterSet::Add(ColumnBinding binding, shared_ptr<RPTFilter> filter, 
 	Add(vector<ColumnBinding> {binding}, std::move(filter), identity_hash);
 }
 
-void ScannerFilterSet::Add(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter, size_t identity_hash) {
+void ScannerFilterSet::Add(const vector<ColumnBinding> &bindings, shared_ptr<RPTFilter> filter, size_t identity_hash,
+                           const RPTFilter *replaces) {
+	if (replaces) {
+		for (auto &entry : entries_) {
+			if (entry.filter.get() == replaces && entry.bindings == bindings) {
+				entry.filter = std::move(filter);
+				entry.identity_hash = identity_hash;
+				return;
+			}
+		}
+	}
 	Entry entry;
 	entry.bindings = bindings;
 	entry.chunk_cols.resize(bindings.size(), DConstants::INVALID_INDEX);

@@ -747,7 +747,9 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 			estimator_->ReleaseSample(*op);
 			vector<DirectFilterInfo> direct;
 			for (auto &filter : cascade_filters_[table]) {
-				direct.push_back({filter.bindings, filter.filter});
+				if (filter.probe) {
+					direct.push_back({filter.bindings, filter.probe});
+				}
 			}
 			auto estimate = estimator_->Estimate(*op, direct);
 			state_.SetFilterTime(table, estimator_->FilterTimeMS());
@@ -788,7 +790,9 @@ void ExcitationGraphManager::UpdateNeighborCardinalities(const vector<shared_ptr
 		vector<DirectFilterInfo> direct_filters;
 		direct_filters.reserve(dest_filters.size());
 		for (auto &dest_filter : dest_filters) {
-			direct_filters.push_back({dest_filter.bindings, dest_filter.filter});
+			if (dest_filter.probe) {
+				direct_filters.push_back({dest_filter.bindings, dest_filter.probe});
+			}
 		}
 
 		auto *dest_scanner = executor_.Find(*dest_op);
@@ -1096,8 +1100,11 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 			vector<DirectFilterInfo> pushed;
 			bool has_residual = false;
 			for (auto &filter : cascade_filters_[table_id]) {
+				if (!filter.probe) {
+					continue;
+				}
 				if (scan && ScannerFilterSet::CanPushdown(*scan, filter.bindings)) {
-					pushed.push_back({filter.bindings, filter.filter});
+					pushed.push_back({filter.bindings, filter.probe});
 				} else {
 					has_residual = true;
 				}
