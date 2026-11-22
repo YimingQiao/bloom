@@ -97,7 +97,7 @@ public:
 	//! env BLOOM_LOG_TRANSFER_STEPS=1). Used to diff oracle vs sampling paths.
 	bool log_transfer_steps = false;
 	//! Excitation threshold: re-excite if cardinality drops below this ratio of baseline
-	double excitation_threshold = 1.0;
+	double excitation_threshold = 0.9;
 	bool activate_small_tables = true;
 	//! How a re-excited source decides whether it carries new information.
 	RPTExcitationMode excitation_mode = RPTExcitationMode::TABLE_SIZE;

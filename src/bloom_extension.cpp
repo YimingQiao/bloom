@@ -376,7 +376,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(RPTOptimizerConfig().activate_small_tables));
 	config.AddExtensionOption(
 	    "bloom_excitation_threshold", "Re-excite below this fraction of the preceding cardinality", LogicalType::DOUBLE,
-	    Value::DOUBLE(EnvDoubleDefault("BLOOM_EXCITATION_THRESHOLD", 1.0)), ValidateExcitationThreshold);
+	    Value::DOUBLE(EnvDoubleDefault("BLOOM_EXCITATION_THRESHOLD", 0.9)), ValidateExcitationThreshold);
 	config.AddExtensionOption(
 	    "bloom_excitation_mode",
 	    "Repeated-transfer information criterion: 'table_size' or exact 'join_key_ndv' equality domains",
