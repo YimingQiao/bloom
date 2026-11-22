@@ -50,6 +50,9 @@ public:
 	}
 
 private:
+	double ComputeOrder(const vector<idx_t> &filters, vector<idx_t> *order) const;
+	mutable vector<idx_t> cached_filters_, cached_order_;
+	mutable double cached_cost_ = 0;
 	idx_t Evaluate(const Expression *expression, const ScannerFilterSet::Entry *filter);
 	ClientContext &context_;
 	const ColumnDataCollection &sample_;

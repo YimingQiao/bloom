@@ -150,6 +150,48 @@ double SampleFilterProfiler::EstimateLocalEvaluationNS(const vector<idx_t> &filt
 }
 
 double SampleFilterProfiler::EstimateEvaluationNS(const vector<idx_t> &filters, vector<idx_t> *order) const {
+	if (filters.size() < 2 || !SampleSize()) {
+		return ComputeOrder(filters, order);
+	}
+	if (cached_filters_ != filters) {
+		vector<idx_t> distinct, deferred;
+		for (auto id : filters) {
+			const auto &obs = observations_[id];
+			if (obs.passed == SampleSize()) {
+				deferred.push_back(id);
+				continue;
+			}
+			auto match = std::find_if(distinct.begin(), distinct.end(), [&](idx_t other) {
+				return obs.passed == observations_[other].passed && obs.passes == observations_[other].passes;
+			});
+			if (match == distinct.end()) {
+				distinct.push_back(id);
+				continue;
+			}
+			// For identical sample outcomes the cheaper predicate can always go first.
+			// The others still execute, at minimum cost on the final surviving rows.
+			if (obs.evaluation_ns < observations_[*match].evaluation_ns) {
+				std::swap(id, *match);
+			}
+			deferred.push_back(id);
+		}
+		cached_cost_ = ComputeOrder(distinct, &cached_order_);
+		if (!deferred.empty()) {
+			auto survivors = Count(distinct);
+			for (auto id : deferred) {
+				cached_cost_ += observations_[id].evaluation_ns * double(survivors) / SampleSize();
+				cached_order_.push_back(id);
+			}
+		}
+		cached_filters_ = filters;
+	}
+	if (order) {
+		*order = cached_order_;
+	}
+	return cached_cost_;
+}
+
+double SampleFilterProfiler::ComputeOrder(const vector<idx_t> &filters, vector<idx_t> *order) const {
 	if (order) {
 		order->clear();
 	}
@@ -173,15 +215,27 @@ double SampleFilterProfiler::EstimateEvaluationNS(const vector<idx_t> &filters, 
 		const idx_t full = states - 1;
 		vector<idx_t> survivors(states, 0);
 		// Histogram the observed pass patterns, then sum over supersets.
-		for (idx_t row = 0; row < rows; row++) {
-			idx_t pattern = 0;
-			const auto bit = uint64_t(1) << (row % 64);
-			for (idx_t i = 0; i < n; i++) {
-				if (observations_[filters[i]].passes[row / 64] & bit) {
-					pattern |= idx_t(1) << i;
+		// Count rows with the same pattern together within each bitmap word.
+		for (idx_t offset = 0; offset < rows; offset += ValidityMask::BITS_PER_VALUE) {
+			auto word = offset / ValidityMask::BITS_PER_VALUE;
+			auto width = MinValue<idx_t>(rows - offset, ValidityMask::BITS_PER_VALUE);
+			auto remaining = ValidityMask::EntryWithValidBits(width);
+			while (remaining) {
+				auto first = remaining & -remaining;
+				auto matches = remaining;
+				idx_t pattern = 0;
+				for (idx_t i = 0; i < n; i++) {
+					auto passes = observations_[filters[i]].passes[word];
+					if (passes & first) {
+						pattern |= idx_t(1) << i;
+						matches &= passes;
+					} else {
+						matches &= ~passes;
+					}
 				}
+				survivors[pattern] += ValidityMask(&matches, width).CountValid(width);
+				remaining &= ~matches;
 			}
-			survivors[pattern]++;
 		}
 		for (idx_t bit = 1; bit < states; bit <<= 1) {
 			for (idx_t base = 0; base < states; base += 2 * bit) {
@@ -302,6 +356,7 @@ void SampleFilterProfiler::Log(const string &table, const vector<idx_t> &filters
 
 idx_t SampleFilterProfiler::MemoryUsage() const {
 	idx_t bytes = sizeof(*this) + columns_.capacity() * sizeof(column_t) + local_filters_.capacity() * sizeof(idx_t);
+	bytes += (cached_filters_.capacity() + cached_order_.capacity()) * sizeof(idx_t);
 	bytes += observations_.capacity() * sizeof(Observation);
 	for (auto &observation : observations_) {
 		bytes += observation.description.capacity() + observation.passes.capacity() * sizeof(uint64_t) +
