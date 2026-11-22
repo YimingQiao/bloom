@@ -48,7 +48,7 @@ private:
 	void IndexAtoms();
 	void Simplify();
 	static bool HasHomomorphism(const LineageExpression &pattern, const LineageExpression &target,
-	                            const vector<idx_t> &target_head);
+	                            const vector<idx_t> &target_head, idx_t excluded = DConstants::INVALID_INDEX);
 	vector<idx_t> head_;
 	vector<Atom> atoms_;
 	idx_t variable_count_ = 0;

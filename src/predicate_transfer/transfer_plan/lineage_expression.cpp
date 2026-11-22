@@ -5,9 +5,10 @@
 #include "duckdb/common/unordered_map.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <functional>
+#include <limits>
 #include <numeric>
-#include <sstream>
 
 namespace duckdb {
 
@@ -25,10 +26,18 @@ void LineageExpression::Normalize() {
 	// expressions need not get the same signature; equal signatures are exact.
 	std::sort(atoms_.begin(), atoms_.end());
 	atoms_.erase(std::unique(atoms_.begin(), atoms_.end()), atoms_.end());
-	unordered_map<idx_t, idx_t> names;
+	// Variable IDs are local, densely allocated by Relation and Conjoin.
+	vector<idx_t> names;
+	idx_t next_name = 0;
 	auto rename = [&](idx_t &variable) {
-		auto entry = names.emplace(variable, names.size());
-		variable = entry.first->second;
+		if (variable >= names.size()) {
+			names.resize(variable + 1, DConstants::INVALID_INDEX);
+		}
+		auto &name = names[variable];
+		if (name == DConstants::INVALID_INDEX) {
+			name = next_name++;
+		}
+		variable = name;
 	};
 	for (auto &variable : head_) {
 		rename(variable);
@@ -38,22 +47,27 @@ void LineageExpression::Normalize() {
 			rename(variable);
 		}
 	}
-	variable_count_ = names.size();
+	variable_count_ = next_name;
 	std::sort(atoms_.begin(), atoms_.end());
-	std::ostringstream out;
-	out << '(';
-	for (auto variable : head_) {
-		out << variable << ',';
-	}
-	out << ')';
-	for (auto &atom : atoms_) {
-		out << atom.symbol << '(';
-		for (auto variable : atom.variables) {
-			out << variable << ',';
+	signature_.clear();
+	auto append_number = [&](idx_t value) {
+		char digits[std::numeric_limits<idx_t>::digits10 + 1];
+		auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+		signature_.append(digits, end);
+	};
+	auto append_tuple = [&](const vector<idx_t> &variables) {
+		signature_ += '(';
+		for (auto variable : variables) {
+			append_number(variable);
+			signature_ += ',';
 		}
-		out << ')';
+		signature_ += ')';
+	};
+	append_tuple(head_);
+	for (auto &atom : atoms_) {
+		append_number(atom.symbol);
+		append_tuple(atom.variables);
 	}
-	signature_ = out.str();
 	signature_hash_ = std::hash<string> {}(signature_);
 	IndexAtoms();
 }
@@ -66,7 +80,7 @@ void LineageExpression::IndexAtoms() {
 }
 
 bool LineageExpression::HasHomomorphism(const LineageExpression &pattern, const LineageExpression &target,
-                                        const vector<idx_t> &target_head) {
+                                        const vector<idx_t> &target_head, idx_t excluded) {
 	if (pattern.head_.size() != target_head.size()) {
 		return false;
 	}
@@ -101,6 +115,9 @@ bool LineageExpression::HasHomomorphism(const LineageExpression &pattern, const 
 		}
 		auto &atom = pattern.atoms_[order[depth]];
 		for (auto candidate : candidates.at(atom.symbol)) {
+			if (candidate == excluded) {
+				continue;
+			}
 			auto &other = target.atoms_[candidate];
 			if (atom.variables.size() != other.variables.size()) {
 				continue;
@@ -140,6 +157,7 @@ bool LineageExpression::Implies(const LineageExpression &premise, const LineageE
 
 void LineageExpression::Simplify() {
 	Normalize();
+	bool removed = false;
 	// A uniquely occurring relation symbol cannot be inferred from other
 	// symbols. Only repeated occurrences need a containment check for removal.
 	for (idx_t i = atoms_.size(); i > 0;) {
@@ -148,16 +166,16 @@ void LineageExpression::Simplify() {
 		if (atom_index_.at(symbol).size() < 2) {
 			continue;
 		}
-		auto candidate = *this;
-		candidate.atoms_.erase(candidate.atoms_.begin() + NumericCast<ptrdiff_t>(i));
-		candidate.IndexAtoms();
-		// Keep variable numbering while checking; Normalize renumbers afterward.
-		if (HasHomomorphism(*this, candidate, candidate.head_)) {
+		// Exclude this atom only on the target side of the containment test.
+		if (HasHomomorphism(*this, *this, head_, i)) {
+			removed = true;
 			atoms_.erase(atoms_.begin() + NumericCast<ptrdiff_t>(i));
 			IndexAtoms();
 		}
 	}
-	Normalize();
+	if (removed) {
+		Normalize();
+	}
 }
 
 shared_ptr<const LineageExpression> LineageExpression::Project(const vector<idx_t> &positions) const {
@@ -183,6 +201,17 @@ shared_ptr<const LineageExpression> LineageExpression::Conjoin(const shared_ptr<
 	for (auto position : left_positions) {
 		D_ASSERT(position < left->head_.size());
 		projected_head.push_back(left->head_[position]);
+	}
+	// A fresh predicate on visible columns adds no variables or equalities,
+	// and cannot supply a witness for any existing relation symbol.
+	if (right->atoms_.size() == 1 && right->variable_count_ == right->head_.size() &&
+	    right->atoms_.front().variables == right->head_ && !left->atom_index_.count(right->atoms_.front().symbol)) {
+		auto result = make_shared_ptr<LineageExpression>();
+		result->head_ = left->head_;
+		result->atoms_ = left->atoms_;
+		result->atoms_.push_back({right->atoms_.front().symbol, std::move(projected_head)});
+		result->Normalize();
+		return result;
 	}
 	// Test the projected head against the existing body and index directly.
 	if (HasHomomorphism(*right, *left, projected_head)) {
