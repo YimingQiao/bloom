@@ -85,26 +85,34 @@ static optional_idx PreservedGroupingInput(LogicalAggregate &aggregate, LogicalO
 
 static bool HasUnusedGroupPayload(LogicalMaterializedCTE &cte) {
 	auto &producer = *cte.children[0];
-	if (producer.type != LogicalOperatorType::LOGICAL_PROJECTION ||
-	    producer.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+	if (producer.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return false;
 	}
-	auto &aggregate = producer.children[0]->Cast<LogicalAggregate>();
-	if (!PreservedGroupingInput(aggregate, *aggregate.children[0]).IsValid() ||
-	    !std::any_of(aggregate.expressions.begin(), aggregate.expressions.end(), [](auto &expr) {
-		    return expr->template Cast<BoundAggregateExpression>().IsDistinct();
-	    })) {
+	auto *input = producer.children[0].get();
+	if (input->type == LogicalOperatorType::LOGICAL_WINDOW) {
+		input = input->children[0].get();
+	}
+	if (input->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		return false;
 	}
+	auto &aggregate = input->Cast<LogicalAggregate>();
+	// If every reference to the DISTINCT aggregates is dead, let DuckDB
+	// prune them before it constructs separate aggregate CTEs for their inputs.
 	vector<ProjectionIndex> payload;
 	for (idx_t i = 0; i < producer.expressions.size(); i++) {
-		bool uses_aggregate = false;
+		bool uses_distinct = false;
 		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*producer.expressions[i], [&](auto &ref) {
-			uses_aggregate |= ref.Binding().table_index == aggregate.aggregate_index;
+			auto binding = ref.Binding();
+			if (binding.table_index == aggregate.aggregate_index && binding.column_index < aggregate.expressions.size()) {
+				uses_distinct |= aggregate.expressions[binding.column_index]->template Cast<BoundAggregateExpression>().IsDistinct();
+			}
 		});
-		if (uses_aggregate) {
+		if (uses_distinct) {
 			payload.emplace_back(i);
 		}
+	}
+	if (payload.empty()) {
+		return false;
 	}
 	column_binding_set_t payload_bindings, used;
 	// Reading an alias in a later projection only matters if a consumer
@@ -886,6 +894,27 @@ static bool HasBoundSubquery(LogicalOperator &op) {
 	return found || std::any_of(op.children.begin(), op.children.end(), [](auto &child) { return HasBoundSubquery(*child); });
 }
 
+static void PruneUnusedGroupInputs(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	// Restrict the early pass to SELECT continuations with a materialized CTE.
+	auto *root = plan.get();
+	while (root->children.size() == 1 && (root->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	       root->type == LogicalOperatorType::LOGICAL_ORDER_BY || root->type == LogicalOperatorType::LOGICAL_LIMIT)) {
+		root = root->children[0].get();
+	}
+	if (root->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+	    Optimizer::OptimizerDisabled(input.context, OptimizerType::UNUSED_COLUMNS) ||
+	    Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ELIMINATION)) {
+		return;
+	}
+	if (!HasUnusedGroupCTE(*plan) || plan->HasVolatileExpressions() || HasBoundSubquery(*plan)) {
+		return;
+	}
+	Optimizer optimizer(input.binder, input.context);
+	RemoveUnusedColumns unused(optimizer);
+	unused.VisitOperator(plan);
+	PruneGroupJoins(*plan);
+}
+
 // General relational rewrites that do not require the SSPT graph or its filters.
 // These rules need the original bound operators, before DuckDB optimizes them.
 static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -909,6 +938,8 @@ static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOpe
 		}
 		return;
 	}
+	// Prune unused CTE payloads before preaggregation introduces partial states for them.
+	PruneUnusedGroupInputs(input, plan);
 	if (filter_pushdown) {
 		PropagateDistinctCountBounds(*plan);
 	}
@@ -924,24 +955,6 @@ static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOpe
 		}
 		MaskFilteredCountKey(*plan);
 	}
-	// Restrict the early pass to SELECT continuations with a materialized CTE.
-	auto *root = plan.get();
-	while (root->children.size() == 1 && (root->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	       root->type == LogicalOperatorType::LOGICAL_ORDER_BY || root->type == LogicalOperatorType::LOGICAL_LIMIT)) {
-		root = root->children[0].get();
-	}
-	if (root->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
-	    Optimizer::OptimizerDisabled(input.context, OptimizerType::UNUSED_COLUMNS) ||
-	    Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ELIMINATION)) {
-		return;
-	}
-	if (!HasUnusedGroupCTE(*plan) || plan->HasVolatileExpressions() || HasBoundSubquery(*plan)) {
-		return;
-	}
-	Optimizer optimizer(input.binder, input.context);
-	RemoveUnusedColumns unused(optimizer);
-	unused.VisitOperator(plan);
-	PruneGroupJoins(*plan);
 }
 
 void RewriteBloomBoundStatement(PlannerExtensionInput &input, BoundStatement &statement) {
