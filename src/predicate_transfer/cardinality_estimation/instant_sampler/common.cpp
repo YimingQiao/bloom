@@ -21,22 +21,33 @@ namespace instant_sampler_internal {
 
 static void ScanBaseLeafRange(ColumnData &column, ColumnScanState &scan_state, idx_t offset, idx_t count,
                               Vector &result) {
+	scan_state.previous_states.clear();
+	auto &segments = column.GetSegmentTree();
 	idx_t scanned = 0;
 	while (scanned < count) {
-		auto segment = column.GetSegmentTree().GetSegment(offset + scanned);
-		if (!segment) {
-			throw InternalException("Instant sample range is outside a column segment");
+		const auto position = offset + scanned;
+		auto segment = scan_state.current;
+		// Each task visits its ranges in storage order. Keep the codec state
+		// (and its decompressed dictionary) while advancing within a segment.
+		if (!scan_state.initialized || scan_state.segment_tree != &segments || position < scan_state.internal_index ||
+		    position >= segment->GetRowStart() + segment->GetCount()) {
+			if (scanned > 0) {
+				// Strings already written to this vector may reference the old state.
+				scan_state.previous_states.push_back(std::move(scan_state.scan_state));
+			}
+			column.ColumnData::InitializeScanWithOffset(scan_state, position);
+			segment = scan_state.current;
+			segment->GetNode().InitializeScan(scan_state);
+			scan_state.initialized = true;
 		}
-		auto segment_offset = offset + scanned - segment->GetRowStart();
-		auto scan_count = MinValue<idx_t>(count - scanned, segment->GetCount() - segment_offset);
-		if (scanned > 0) {
-			column.InitializeScanWithOffset(scan_state, offset + scanned);
-		}
-		segment->GetNode().InitializeScan(scan_state);
-		if (segment_offset > 0) {
+		scan_state.offset_in_column = position;
+		if (scan_state.internal_index < position) {
 			segment->GetNode().Skip(scan_state);
 		}
+		auto scan_count = MinValue<idx_t>(count - scanned, segment->GetRowStart() + segment->GetCount() - position);
 		segment->GetNode().Scan(scan_state, scan_count, result, scanned, ScanVectorType::SCAN_FLAT_VECTOR);
+		scan_state.offset_in_column = position + scan_count;
+		scan_state.internal_index = scan_state.offset_in_column;
 		scanned += scan_count;
 	}
 }
@@ -54,16 +65,8 @@ static void ScanBasePhysicalRange(ColumnData &column, ColumnScanState &scan_stat
 	}
 	auto &validity = standard_column.GetValidityData();
 	auto &validity_state = scan_state.child_states[0];
-	// StandardColumnData initializes the value and validity states together.
-	// Reuse those exact-offset states and scan directly into the destination;
-	// allocating and copying a temporary vector for every physical segment is
-	// unnecessary for SCAN_FLAT_VECTOR.
-	column.InitializeScanWithOffset(scan_state, offset);
+	// Value and validity segments have independent boundaries and cursors.
 	ScanBaseLeafRange(column, scan_state, offset, count, result);
-	// A value range that crosses physical segments can reinitialize the parent
-	// StandardColumnData and, with it, this child state. Restore the original
-	// validity offset before scanning the validity stream.
-	validity.InitializeScanWithOffset(validity_state, offset);
 	ScanBaseLeafRange(validity, validity_state, offset, count, result);
 }
 
