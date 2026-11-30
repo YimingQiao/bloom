@@ -415,10 +415,8 @@ static idx_t CeilDivide(idx_t value, idx_t divisor) {
 // ---------------------------------------------------------------------------
 static const char *InstantSampleSourceName(InstantSampleSource source) {
 	switch (source) {
-	case InstantSampleSource::NATIVE_SCATTERED:
-		return "instant_native_scattered";
-	case InstantSampleSource::NATIVE_BLOCK:
-		return "instant_native_block";
+	case InstantSampleSource::NATIVE:
+		return "instant_native";
 	case InstantSampleSource::PARQUET:
 		return "instant_parquet";
 	case InstantSampleSource::UNKNOWN:
@@ -436,13 +434,9 @@ void TableSampleManager::LogInstantSample(const Entry &sample, const InstantSamp
 	idx_t target_accesses;
 	idx_t rows_per_access;
 	switch (result.source) {
-	case InstantSampleSource::NATIVE_SCATTERED:
+	case InstantSampleSource::NATIVE:
 		target_accesses = config_.instant_access_points;
 		rows_per_access = config_.instant_rows_per_access;
-		break;
-	case InstantSampleSource::NATIVE_BLOCK:
-		target_accesses = config_.instant_block_windows;
-		rows_per_access = STANDARD_VECTOR_SIZE;
 		break;
 	case InstantSampleSource::PARQUET:
 		target_accesses = config_.instant_parquet_row_groups;
@@ -472,8 +466,7 @@ void TableSampleManager::LogInstantSample(const Entry &sample, const InstantSamp
 	if (result.source != InstantSampleSource::PARQUET) {
 		std::cerr << " consistency=" << (config_.instant_snapshot ? "snapshot" : "storage_direct");
 	}
-	std::cerr << " decoded_rows=" << result.decoded_rows << " prefetched_blocks=" << result.prefetched_blocks
-	          << " prefetch_tasks=" << result.prefetch_task_count << " prefetch=" << result.prefetch_ms << "ms"
+	std::cerr << " decoded_rows=" << result.decoded_rows
 	          << " tasks=" << result.task_count << " scheduler_setup=" << result.scheduler_setup_ms << "ms"
 	          << " schedule=" << result.schedule_ms << "ms wait=" << result.wait_ms << "ms"
 	          << " locate=" << result.locate_ms << "ms decode=" << result.decode_ms << "ms filter=" << result.filter_ms
@@ -539,19 +532,11 @@ void TableSampleManager::BuildInstantSample(Entry &sample, const LogicalOperator
 		idx_t predicate_count = 0;
 		auto local_predicate = BuildLocalPredicate(sample, op, column_types, predicate_count, log);
 		std::mt19937_64 random(table_seed);
-		if (config_.instant_access == RPTInstantAccessMode::BLOCK) {
-			auto result =
-			    BuildInstantBlockSample(context_, table->GetStorage(), column_ids, column_types, config_.target_rows,
-				                        config_.instant_block_windows, log, config_.instant_snapshot,
-				                        config_.filter_profiling ? nullptr : local_predicate.get(), random);
-			AdoptInstantSample(sample, std::move(result), predicate_count, table_seed);
-		} else {
-			auto result = BuildInstantScatteredSample(
-			    context_, table->GetStorage(), column_ids, column_types, config_.instant_access_points,
-			    config_.instant_rows_per_access, log, config_.instant_snapshot,
-			    config_.filter_profiling ? nullptr : local_predicate.get(), random);
-			AdoptInstantSample(sample, std::move(result), predicate_count, table_seed);
-		}
+		auto result = BuildInstantNativeSample(
+		    context_, table->GetStorage(), column_ids, column_types, config_.instant_access_points,
+		    config_.instant_rows_per_access, log, config_.instant_snapshot,
+		    config_.filter_profiling ? nullptr : local_predicate.get(), random);
+		AdoptInstantSample(sample, std::move(result), predicate_count, table_seed);
 		return;
 	}
 

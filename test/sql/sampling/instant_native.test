@@ -1,5 +1,5 @@
 # name: test/sql/sampling/instant_native.test
-# description: compare prepared, scattered, and block sampling on native tables
+# description: compare prepared and instant sampling on native tables
 # group: [sampling]
 
 require bloom
@@ -63,14 +63,3 @@ query I
 SELECT loaded_samples FROM bloom_preload_samples();
 ----
 0
-
-statement ok
-SET bloom_instant_access = 'block';
-
-query IIII
-SELECT count(*), sum(l.id), sum(length(l.payload)), sum(l.tail_col)
-FROM rpt_native_left l
-JOIN rpt_native_right r USING (id)
-WHERE r.keep AND l.middle_col >= 0;
-----
-100	495000	1188	296

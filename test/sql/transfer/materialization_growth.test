@@ -28,9 +28,6 @@ statement ok
 SET bloom_sample_mode='instant';
 
 statement ok
-SET bloom_instant_access='scattered';
-
-statement ok
 SET bloom_instant_access_points=4;
 
 statement ok

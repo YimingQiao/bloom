@@ -30,7 +30,6 @@ SamplingCardinalityEstimator::SamplingCardinalityEstimator(ClientContext &contex
 	D_ASSERT(config_.in_memory_sample_size > 0);
 	D_ASSERT(config_.instant_access_points > 0);
 	D_ASSERT(config_.instant_rows_per_access > 0);
-	D_ASSERT(config_.instant_block_windows > 0);
 	D_ASSERT(config_.instant_parquet_row_groups > 0);
 }
 

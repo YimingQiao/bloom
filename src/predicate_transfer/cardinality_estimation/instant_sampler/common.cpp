@@ -1,9 +1,13 @@
 #include "predicate_transfer/cardinality_estimation/instant_sampler/common.hpp"
 
+#include "duckdb/common/fsst.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/parallel/task_executor.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/compression/dict_fsst/decompression.hpp"
 #include "duckdb/storage/table/column_data.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 #include "duckdb/storage/table/row_group_collection.hpp"
@@ -18,6 +22,72 @@
 
 namespace duckdb {
 namespace instant_sampler_internal {
+
+// Owns the strings decoded from one segment for the lifetime of the scan state.
+class SampleDictFSSTScanState : public dict_fsst::CompressedStringScanState {
+public:
+	explicit SampleDictFSSTScanState(ColumnSegment &segment)
+	    : CompressedStringScanState(segment, BufferManager::GetBufferManager(segment.GetDatabase()).Pin(
+	                                             segment.GetBlockHandle())),
+	      decoded_strings(segment.GetType(), nullptr) {
+		Initialize(false);
+		if (mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
+			return;
+		}
+		offsets.resize(dict_count);
+		idx_t offset = 0;
+		for (idx_t index = 0; index < dict_count; index++) {
+			offsets[index] = NumericCast<uint32_t>(offset);
+			offset += string_lengths[index];
+		}
+		if (offset > dictionary_size) {
+			throw IOException("DICT_FSST sample dictionary lengths exceed the segment dictionary size");
+		}
+		if (decoder) {
+			decoded.resize(dict_count);
+		}
+	}
+
+	void ScanSample(Vector &result, idx_t result_offset, idx_t start, idx_t count) {
+		if (mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
+			ScanToFlatVector(result, result_offset, start, count);
+			return;
+		}
+
+		auto &indices = GetSelVec(start, count);
+		auto output = FlatVector::Writer<string_t>(result, count, result_offset);
+		for (idx_t row = 0; row < count; row++) {
+			const auto index = indices.get_index(row);
+			if (index >= dict_count) {
+				throw IOException("DICT_FSST sample references an invalid dictionary index");
+			}
+			if (index == 0) {
+				output.WriteNull();
+				continue;
+			}
+			output.WriteStringRef(ReadString(index));
+		}
+	}
+
+private:
+	string_t ReadString(idx_t index) {
+		const auto length = string_lengths[index];
+		auto data = char_ptr_cast(dict_ptr + offsets[index]);
+		if (!decoder || length == 0) {
+			return string_t(data, length);
+		}
+		auto &value = decoded[index];
+		if (value.GetSize() == 0) {
+			value = FSSTPrimitives::DecompressValue(decoder, StringVector::GetStringAllocator(decoded_strings), data,
+			                                        length);
+		}
+		return value;
+	}
+
+	Vector decoded_strings;
+	vector<uint32_t> offsets;
+	vector<string_t> decoded;
+};
 
 static void ScanBaseLeafRange(ColumnData &column, ColumnScanState &scan_state, idx_t offset, idx_t count,
                               Vector &result) {
@@ -37,7 +107,12 @@ static void ScanBaseLeafRange(ColumnData &column, ColumnScanState &scan_state, i
 			}
 			column.ColumnData::InitializeScanWithOffset(scan_state, position);
 			segment = scan_state.current;
-			segment->GetNode().InitializeScan(scan_state);
+			auto &node = segment->GetNode();
+			if (node.GetCompressionFunction().type == CompressionType::COMPRESSION_DICT_FSST) {
+				scan_state.scan_state = make_uniq<SampleDictFSSTScanState>(node);
+			} else {
+				node.InitializeScan(scan_state);
+			}
 			scan_state.initialized = true;
 		}
 		scan_state.offset_in_column = position;
@@ -45,7 +120,14 @@ static void ScanBaseLeafRange(ColumnData &column, ColumnScanState &scan_state, i
 			segment->GetNode().Skip(scan_state);
 		}
 		auto scan_count = MinValue<idx_t>(count - scanned, segment->GetRowStart() + segment->GetCount() - position);
-		segment->GetNode().Scan(scan_state, scan_count, result, scanned, ScanVectorType::SCAN_FLAT_VECTOR);
+		auto &node = segment->GetNode();
+		if (node.GetCompressionFunction().type == CompressionType::COMPRESSION_DICT_FSST) {
+			scan_state.scan_state->Cast<SampleDictFSSTScanState>().ScanSample(result, scanned,
+			                                                               scan_state.GetPositionInSegment(),
+			                                                               scan_count);
+		} else {
+			node.Scan(scan_state, scan_count, result, scanned, ScanVectorType::SCAN_FLAT_VECTOR);
+		}
 		scan_state.offset_in_column = position + scan_count;
 		scan_state.internal_index = scan_state.offset_in_column;
 		scanned += scan_count;
@@ -82,12 +164,11 @@ idx_t CeilDivide(idx_t value, idx_t divisor) {
 	return value / divisor + (value % divisor != 0);
 }
 
-static idx_t ScanDirectRange(ClientContext &context, RowGroupCollection &collection,
-                             RowGroupSegmentTree &row_group_tree, TransactionData transaction,
-                             const vector<StorageIndex> &column_ids, TableScanState &scan_state, DataChunk &scan_chunk,
-                             DataChunk &result_chunk, const InstantSampleRange &range, idx_t result_offset,
-                             bool snapshot_safe, DirectStorageScanTiming *timing,
-                             const vector<idx_t> *sample_offsets = nullptr) {
+static idx_t ReadSampleVector(ClientContext &context, RowGroupCollection &collection,
+                              RowGroupSegmentTree &row_group_tree, TransactionData transaction,
+                              const vector<StorageIndex> &column_ids, TableScanState &scan_state, DataChunk &scan_chunk,
+                              DataChunk &result_chunk, const SelectedStorageVector &range, bool snapshot_safe,
+                              DirectStorageScanTiming *timing) {
 	auto locate_started = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	auto row_group = row_group_tree.GetSegment(range.row_start);
 	if (!row_group) {
@@ -105,18 +186,15 @@ static idx_t ScanDirectRange(ClientContext &context, RowGroupCollection &collect
 
 	auto decode_started = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	scan_chunk.Reset();
-	SelectionVector selected(STANDARD_VECTOR_SIZE);
+	const auto result_offset = result_chunk.size();
 	idx_t selected_count = 0;
-	auto desired_count = sample_offsets ? sample_offsets->size() : range.row_count;
 	if (snapshot_safe) {
+		D_ASSERT(local_offset % STANDARD_VECTOR_SIZE == 0);
+		const auto &offsets = range.sample_offsets;
+		const auto desired_count = offsets.size();
+		SelectionVector selected(desired_count);
 		auto vector_index = local_offset / STANDARD_VECTOR_SIZE;
-		auto vector_start = vector_index * STANDARD_VECTOR_SIZE;
-		auto offset_in_vector = local_offset - vector_start;
-		if (range.row_count > STANDARD_VECTOR_SIZE - offset_in_vector) {
-			throw InternalException("Snapshot-safe instant sample range crosses a DuckDB vector boundary");
-		}
-		auto vector_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, row_group->GetCount() - vector_start);
-		auto scan_end = row_group->GetRowStart() + vector_start + vector_count;
+		auto scan_end = range.row_start + range.row_count;
 		if (!RowGroupCollection::InitializeScanInRowGroup(context, scan_state.table_state, collection, *row_group,
 		                                                  vector_index, scan_end)) {
 			throw InternalException("Instant sample could not initialize its row-group scan");
@@ -124,21 +202,16 @@ static idx_t ScanDirectRange(ClientContext &context, RowGroupCollection &collect
 
 		row_group_data.Scan(ScanOptions(transaction), scan_state.table_state, scan_chunk);
 		auto visible_count = scan_chunk.size();
-		auto desired_at = [&](idx_t index) {
-			auto relative_offset = sample_offsets ? (*sample_offsets)[index] : index;
-			D_ASSERT(relative_offset < range.row_count);
-			return offset_in_vector + relative_offset;
-		};
-		if (visible_count == vector_count) {
-			for (idx_t desired_index = 0; desired_index < desired_count; desired_index++) {
-				selected.set_index(selected_count++, desired_at(desired_index));
+		if (visible_count == range.row_count) {
+			for (auto offset : offsets) {
+				selected.set_index(selected_count++, offset);
 			}
 		} else {
 			idx_t visible_index = 0;
 			idx_t desired_index = 0;
 			while (visible_index < visible_count && desired_index < desired_count) {
 				auto source_index = scan_state.table_state.valid_sel.get_index(visible_index);
-				auto desired_offset = desired_at(desired_index);
+				auto desired_offset = offsets[desired_index];
 				if (source_index < desired_offset) {
 					visible_index++;
 				} else if (source_index > desired_offset) {
@@ -150,7 +223,12 @@ static idx_t ScanDirectRange(ClientContext &context, RowGroupCollection &collect
 				}
 			}
 		}
+		if (selected_count > 0) {
+			scan_chunk.Slice(selected, selected_count);
+			scan_chunk.Flatten();
+		}
 	} else {
+		D_ASSERT(range.sample_offsets.empty());
 		// Sampling only guides the optimizer, so the performance-first path reads
 		// the narrow base-segment range. It deliberately ignores update overlays,
 		// delete visibility, and transaction-local rows; the actual query is still
@@ -161,15 +239,9 @@ static idx_t ScanDirectRange(ClientContext &context, RowGroupCollection &collect
 			                      scan_chunk.data[col]);
 		}
 		scan_chunk.SetChildCardinality(range.row_count);
-		for (idx_t desired_index = 0; desired_index < desired_count; desired_index++) {
-			auto relative_offset = sample_offsets ? (*sample_offsets)[desired_index] : desired_index;
-			D_ASSERT(relative_offset < range.row_count);
-			selected.set_index(selected_count++, relative_offset);
-		}
+		selected_count = range.row_count;
 	}
 	if (selected_count > 0) {
-		scan_chunk.Slice(selected, selected_count);
-		scan_chunk.Flatten();
 		for (idx_t col = 0; col < result_chunk.ColumnCount(); col++) {
 			VectorOperations::Copy(scan_chunk.data[col], result_chunk.data[col], selected_count, 0, result_offset);
 		}
@@ -259,15 +331,14 @@ static void ExecuteStorageSampleTask(idx_t task_id, StorageSampleJob &job, uniqu
 	};
 	for (idx_t index = vector_begin; index < vector_end; index++) {
 		auto &sample_vector = job.sample_vectors[index];
-		auto candidate_count = sample_vector.sample_offsets.size();
+		auto candidate_count = sample_vector.SampleCount();
 		D_ASSERT(candidate_count <= STANDARD_VECTOR_SIZE);
 		if (candidate_count > STANDARD_VECTOR_SIZE - chunk.size()) {
 			flush();
 		}
-		InstantSampleRange range {sample_vector.row_start, sample_vector.row_count};
-		task_sampled_rows += ScanDirectRange(job.context, job.collection, job.row_group_tree, job.transaction,
-		                                     job.column_ids, scan_state, scan_chunk, chunk, range, chunk.size(),
-		                                     job.snapshot_safe, timing, &sample_vector.sample_offsets);
+		task_sampled_rows += ReadSampleVector(job.context, job.collection, job.row_group_tree, job.transaction,
+		                                      job.column_ids, scan_state, scan_chunk, chunk, sample_vector,
+		                                      job.snapshot_safe, timing);
 		if (chunk.size() == STANDARD_VECTOR_SIZE) {
 			flush();
 		}
@@ -302,37 +373,6 @@ private:
 	unique_ptr<Expression> local_predicate;
 };
 
-class DiskStoragePrefetchTask : public BaseExecutorTask {
-public:
-	DiskStoragePrefetchTask(TaskExecutor &executor, idx_t task_id, idx_t task_count, ClientContext &context,
-	                        BufferManager &buffer_manager, const vector<shared_ptr<BlockHandle>> &handles)
-	    : BaseExecutorTask(executor), task_id(task_id), task_count(task_count), context(context),
-	      buffer_manager(buffer_manager), handles(handles) {
-	}
-
-	void ExecuteTask() override {
-		auto begin = task_id * handles.size() / task_count;
-		auto end = (task_id + 1) * handles.size() / task_count;
-		vector<shared_ptr<BlockHandle>> local_handles;
-		local_handles.reserve(end - begin);
-		for (idx_t i = begin; i < end; i++) {
-			local_handles.push_back(handles[i]);
-		}
-		buffer_manager.Prefetch(QueryContext(context), local_handles);
-	}
-
-	string TaskType() const override {
-		return "RPTDiskStoragePrefetch";
-	}
-
-private:
-	idx_t task_id;
-	idx_t task_count;
-	ClientContext &context;
-	BufferManager &buffer_manager;
-	const vector<shared_ptr<BlockHandle>> &handles;
-};
-
 vector<idx_t> SelectStratifiedExactlyK(idx_t population_size, idx_t target_size, std::mt19937_64 &random) {
 	vector<idx_t> result;
 	if (population_size == 0 || target_size == 0) {
@@ -346,22 +386,6 @@ vector<idx_t> SelectStratifiedExactlyK(idx_t population_size, idx_t target_size,
 		std::uniform_int_distribution<idx_t> distribution(begin, end - 1);
 		result.push_back(distribution(random));
 	}
-	return result;
-}
-
-vector<idx_t> SelectWindowRows(idx_t window_size, idx_t target_size, std::mt19937_64 &random) {
-	vector<idx_t> result;
-	if (window_size == 0 || target_size == 0) {
-		return result;
-	}
-	target_size = MinValue(target_size, window_size);
-	result.reserve(target_size);
-	std::uniform_int_distribution<idx_t> distribution(0, window_size - 1);
-	auto phase = distribution(random);
-	for (idx_t i = 0; i < target_size; i++) {
-		result.push_back((phase + i * window_size / target_size) % window_size);
-	}
-	std::sort(result.begin(), result.end());
 	return result;
 }
 
@@ -402,24 +426,6 @@ vector<idx_t> AllocateProportionalQuotas(const vector<idx_t> &capacities, idx_t 
 	return quotas;
 }
 
-void PrefetchStorageBlocks(ClientContext &context, BufferManager &buffer_manager,
-                           const vector<shared_ptr<BlockHandle>> &blocks, InstantSampleResult &result) {
-	if (blocks.empty()) {
-		return;
-	}
-	auto prefetch_started = std::chrono::steady_clock::now();
-	TaskExecutor prefetch_executor(context, TaskSchedulerType::ASYNC);
-	auto prefetch_tasks = MinValue<idx_t>(INSTANT_BLOCK_TASK_LIMIT, blocks.size());
-	result.prefetch_task_count = prefetch_tasks;
-	for (idx_t task = 0; task < prefetch_tasks; task++) {
-		prefetch_executor.ScheduleTask(make_uniq<DiskStoragePrefetchTask>(prefetch_executor, task, prefetch_tasks,
-		                                                                  context, buffer_manager, blocks));
-	}
-	prefetch_executor.WorkOnTasks();
-	result.prefetch_ms =
-	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefetch_started).count();
-}
-
 void ExecuteStorageScan(ClientContext &context, RowGroupCollection &collection, RowGroupSegmentTree &row_group_tree,
                         const TransactionData &transaction, const vector<StorageIndex> &column_ids,
                         const vector<LogicalType> &column_types, const vector<SelectedStorageVector> &sample_vectors,
@@ -429,16 +435,15 @@ void ExecuteStorageScan(ClientContext &context, RowGroupCollection &collection, 
 		return;
 	}
 	D_ASSERT(task_limit > 0);
-	idx_t decoded_rows = 0;
 	for (auto &sample_vector : sample_vectors) {
-		decoded_rows += sample_vector.row_count;
+		result.decoded_rows += sample_vector.row_count;
 	}
-	D_ASSERT(decoded_rows > 0);
-	// Tiny dimensions do not contain enough decoding work to repay task
-	// scheduling. Keep at least half a DuckDB vector of physical input per
-	// worker; the normal 8K scattered sample still uses all eight workers.
-	auto useful_tasks = CeilDivide(decoded_rows, STANDARD_VECTOR_SIZE / 2);
-	auto task_count = MinValue<idx_t>(task_limit, MinValue<idx_t>(sample_vectors.size(), useful_tasks));
+	D_ASSERT(result.decoded_rows > 0);
+	// Keep at least half a vector of decoding per task and avoid splitting
+	// the scan when the async executor has no workers.
+	const auto available_workers = MaxValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfAsyncThreads(), 1);
+	const auto useful_tasks = CeilDivide(result.decoded_rows, STANDARD_VECTOR_SIZE / 2);
+	const auto task_count = std::min({task_limit, sample_vectors.size(), useful_tasks, available_workers});
 	D_ASSERT(task_count > 0);
 	result.task_count = task_count;
 	vector<shared_ptr<ColumnDataCollection>> task_outputs(task_count);

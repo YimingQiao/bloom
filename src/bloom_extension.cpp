@@ -86,12 +86,6 @@ static RPTSamplingMode ReadSampleMode(const Value &value) {
 	                                                                                   : RPTSamplingMode::INSTANT;
 }
 
-static RPTInstantAccessMode ReadInstantAccess(const Value &value) {
-	return ReadChoice(value, "bloom_instant_access", "scattered", "block") == "scattered"
-	           ? RPTInstantAccessMode::SCATTERED
-	           : RPTInstantAccessMode::BLOCK;
-}
-
 static RPTExcitationMode ReadExcitationMode(const Value &value) {
 	return ReadChoice(value, "bloom_excitation_mode", "table_size", "join_key_ndv") == "table_size"
 	           ? RPTExcitationMode::TABLE_SIZE
@@ -100,10 +94,6 @@ static RPTExcitationMode ReadExcitationMode(const Value &value) {
 
 static void ValidateSampleMode(ClientContext &, SetScope, Value &value) {
 	ReadSampleMode(value);
-}
-
-static void ValidateInstantAccess(ClientContext &, SetScope, Value &value) {
-	ReadInstantAccess(value);
 }
 
 static void ValidateExcitationMode(ClientContext &, SetScope, Value &value) {
@@ -127,10 +117,6 @@ static void ValidateInstantAccessPoints(ClientContext &, SetScope, Value &value)
 
 static void ValidateInstantRowsPerAccess(ClientContext &, SetScope, Value &value) {
 	ValidateUnsignedRange(value, "bloom_instant_rows_per_access", 1000000);
-}
-
-static void ValidateInstantBlockWindows(ClientContext &, SetScope, Value &value) {
-	ValidateUnsignedRange(value, "bloom_instant_block_windows", 1000000);
 }
 
 static void ValidateInstantParquetRowGroups(ClientContext &, SetScope, Value &value) {
@@ -236,9 +222,6 @@ void BloomOptimizerExtension::Optimize(OptimizerExtensionInput &input, unique_pt
 	if (input.context.TryGetCurrentSetting("bloom_sample_mode", setting)) {
 		config.sampling.mode = ReadSampleMode(setting);
 	}
-	if (input.context.TryGetCurrentSetting("bloom_instant_access", setting)) {
-		config.sampling.instant_access = ReadInstantAccess(setting);
-	}
 	if (input.context.TryGetCurrentSetting("bloom_instant_snapshot", setting)) {
 		config.sampling.instant_snapshot = setting.GetValue<bool>();
 	}
@@ -249,10 +232,6 @@ void BloomOptimizerExtension::Optimize(OptimizerExtensionInput &input, unique_pt
 	if (input.context.TryGetCurrentSetting("bloom_instant_rows_per_access", setting)) {
 		ValidateUnsignedRange(setting, "bloom_instant_rows_per_access", 1000000);
 		config.sampling.instant_rows_per_access = setting.GetValue<idx_t>();
-	}
-	if (input.context.TryGetCurrentSetting("bloom_instant_block_windows", setting)) {
-		ValidateUnsignedRange(setting, "bloom_instant_block_windows", 1000000);
-		config.sampling.instant_block_windows = setting.GetValue<idx_t>();
 	}
 	if (input.context.TryGetCurrentSetting("bloom_instant_parquet_row_groups", setting)) {
 		ValidateUnsignedRange(setting, "bloom_instant_parquet_row_groups", 1000000);
@@ -324,7 +303,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("bloom_sample_cache_dir",
 	                          "Prepared-sample cache directory ('auto' stores it beside the database)",
 	                          LogicalType::VARCHAR, Value(EnvStringDefault("BLOOM_SAMPLE_CACHE_DIR", "auto")));
-	config.AddExtensionOption("bloom_sample_size", "Target rows for prepared, block, and Parquet sampling",
+	config.AddExtensionOption("bloom_sample_size", "Target rows for prepared and Parquet sampling",
 	                          LogicalType::UBIGINT, Value::UBIGINT(EnvUBigIntDefault("BLOOM_SAMPLE_SIZE", 10000)),
 	                          ValidateSampleSize);
 	config.AddExtensionOption(
@@ -341,23 +320,16 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value(EnvStringDefault("BLOOM_SAMPLE_MODE", "instant")),
 	                          ValidateSampleMode);
 	config.AddExtensionOption(
-	    "bloom_instant_access",
-	    "Native-storage instant access policy: 'scattered' (resident data) or 'block' (cold data)",
-	    LogicalType::VARCHAR, Value(EnvStringDefault("BLOOM_INSTANT_ACCESS", "scattered")), ValidateInstantAccess);
-	config.AddExtensionOption(
 	    "bloom_instant_snapshot",
 	    "Use the active transaction snapshot for native instant samples instead of direct base-storage reads",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_INSTANT_SNAPSHOT", false)));
 	config.AddExtensionOption("bloom_instant_access_points",
-	                          "Stratified access points used by scattered instant sampling", LogicalType::UBIGINT,
+	                          "Stratified access points used by native instant sampling", LogicalType::UBIGINT,
 	                          Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_ACCESS_POINTS", 256)),
 	                          ValidateInstantAccessPoints);
 	config.AddExtensionOption(
-	    "bloom_instant_rows_per_access", "Contiguous rows decoded at each scattered access point", LogicalType::UBIGINT,
+	    "bloom_instant_rows_per_access", "Contiguous rows decoded at each native instant sampling access point", LogicalType::UBIGINT,
 	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_ROWS_PER_ACCESS", 32)), ValidateInstantRowsPerAccess);
-	config.AddExtensionOption(
-	    "bloom_instant_block_windows", "Block-aligned windows used by cold instant sampling", LogicalType::UBIGINT,
-	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_BLOCK_WINDOWS", 16)), ValidateInstantBlockWindows);
 	config.AddExtensionOption(
 	    "bloom_instant_parquet_row_groups", "Stratified Parquet row groups sampled per table", LogicalType::UBIGINT,
 	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_PARQUET_ROW_GROUPS", 8)), ValidateInstantParquetRowGroups);

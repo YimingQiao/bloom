@@ -122,8 +122,7 @@ idx_t ExcitationGraphManager::EstimateInitialSampleMemory() const {
 		auto table = get.GetTable();
 		auto input_rows = MaxValue<idx_t>(ComputeBaseTableRows(op), op.estimated_cardinality);
 		auto target_rows = config.sampling.target_rows;
-		if (config.sampling.mode == RPTSamplingMode::INSTANT &&
-		    config.sampling.instant_access == RPTInstantAccessMode::SCATTERED) {
+		if (config.sampling.mode == RPTSamplingMode::INSTANT && table) {
 			target_rows =
 			    SaturatingMultiply(config.sampling.instant_access_points, config.sampling.instant_rows_per_access);
 		}
@@ -957,12 +956,9 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 		          << (config.sampling.mode == RPTSamplingMode::PREPARED ? "prepared" : "instant")
 		          << " target_rows=" << config.sampling.target_rows;
 		if (config.sampling.mode == RPTSamplingMode::INSTANT) {
-			std::cerr << " access="
-			          << (config.sampling.instant_access == RPTInstantAccessMode::SCATTERED ? "scattered" : "block")
-			          << " consistency=" << (config.sampling.instant_snapshot ? "snapshot" : "storage_direct")
+			std::cerr << " consistency=" << (config.sampling.instant_snapshot ? "snapshot" : "storage_direct")
 			          << " access_points=" << config.sampling.instant_access_points
 			          << " rows_per_access=" << config.sampling.instant_rows_per_access
-			          << " block_windows=" << config.sampling.instant_block_windows
 			          << " parquet_row_groups=" << config.sampling.instant_parquet_row_groups
 			          << " seed=" << config.sampling.seed;
 		}

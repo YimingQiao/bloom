@@ -39,7 +39,6 @@ class SampleFilterTest(unittest.TestCase):
                 ALTER TABLE generated_subject RENAME TO subject;
                 """
             sample_mode = "prepared" if mode == "prepared" else "instant"
-            access = "block" if mode == "block" else "scattered"
             directory = directory.replace("'", "''")
             source = "subject"
             export = ""
@@ -56,7 +55,6 @@ class SampleFilterTest(unittest.TestCase):
                 SET bloom_sample_cache_dir = '{directory}/samples';
                 SET bloom_sample_mode = '{sample_mode}';
                 SET bloom_sample_size = 10000;
-                SET bloom_instant_access = '{access}';
                 SET bloom_instant_access_points = 1;
                 SET bloom_instant_rows_per_access = 1000;
                 CREATE TABLE probe AS SELECT i::INTEGER id FROM range(100) r(i);
@@ -111,7 +109,7 @@ class SampleFilterTest(unittest.TestCase):
             ("(a.x = 1 AND a.s = 'yes') OR a.y = 2", 3),
             ("CAST(a.x AS BIGINT) < a.y", 2),
         ]
-        for mode in ("prepared", "scattered", "block"):
+        for mode in ("prepared", "instant"):
             for reverse in (False, True):
                 for predicate, columns in cases:
                     with self.subTest(mode=mode, reverse=reverse, predicate=predicate):
@@ -120,7 +118,7 @@ class SampleFilterTest(unittest.TestCase):
     def test_missing_column_skips_whole_or(self):
         # rowid is not sampled. Applying just x=1 would drop rows accepted by
         # the other OR arm, so the sample must retain every row instead.
-        for mode in ("prepared", "scattered", "block"):
+        for mode in ("prepared", "instant"):
             with self.subTest(mode=mode):
                 self.check_filter("a.x = 1 OR a.rowid = 0", mode, skipped=True)
 
@@ -130,13 +128,13 @@ class SampleFilterTest(unittest.TestCase):
                 self.check_filter("a.x = 1 OR a.s = 'yes'", "parquet", reverse=reverse)
 
     def test_generated_columns_preserve_sample_layout(self):
-        for mode in ("prepared", "scattered", "block"):
+        for mode in ("prepared", "instant"):
             for predicate in ("a.x < a.y", "a.x = 1 OR a.y = 2"):
                 with self.subTest(mode=mode, predicate=predicate):
                     self.check_filter(predicate, mode, columns=2, generated=True)
 
     def test_single_column_and_null_predicates(self):
-        for mode in ("prepared", "scattered", "block"):
+        for mode in ("prepared", "instant"):
             for predicate in ("a.x = 1", "a.x IS NULL", "a.x IS NULL OR a.y = 2"):
                 with self.subTest(mode=mode, predicate=predicate):
                     self.check_filter(predicate, mode)

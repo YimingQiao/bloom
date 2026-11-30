@@ -22,8 +22,7 @@ enum class InstantSampleStatus : uint8_t {
 
 enum class InstantSampleSource : uint8_t {
 	UNKNOWN,
-	NATIVE_SCATTERED,
-	NATIVE_BLOCK,
+	NATIVE,
 	PARQUET,
 };
 
@@ -69,7 +68,6 @@ struct InstantSampleResult {
 	idx_t candidate_rows = 0;
 	idx_t candidate_chunks = 0;
 	double metadata_ms = 0;
-	double prefetch_ms = 0;
 	double scan_ms = 0;
 	double scheduler_setup_ms = 0;
 	double schedule_ms = 0;
@@ -81,11 +79,8 @@ struct InstantSampleResult {
 	double combine_ms = 0;
 	double task_wall_ms = 0;
 	idx_t task_count = 0;
-	idx_t prefetch_task_count = 0;
-	idx_t prefetched_blocks = 0;
 	idx_t decoded_rows = 0;
 	idx_t sampled_rows = 0;
-	vector<idx_t> selected_chunk_ordinals;
 	vector<idx_t> selected_row_offsets;
 
 	explicit operator bool() const {
@@ -102,18 +97,11 @@ InstantSampleResult BuildInstantParquetSample(ClientContext &context, LogicalGet
                                               const InstantParquetSamplePlan &plan, bool collect_timing,
                                               const Expression *local_predicate);
 
-//! Read many small stratified ranges. Intended for resident native storage.
-InstantSampleResult BuildInstantScatteredSample(ClientContext &context, DataTable &table,
+//! Read stratified ranges from native DuckDB storage.
+InstantSampleResult BuildInstantNativeSample(ClientContext &context, DataTable &table,
                                                 const vector<StorageIndex> &column_ids,
                                                 const vector<LogicalType> &column_types, idx_t target_access_points,
                                                 idx_t rows_per_access, bool collect_timing, bool snapshot_safe,
                                                 const Expression *local_predicate, std::mt19937_64 &random);
-
-//! Prefetch and decode a few aligned windows. Intended for cold native storage.
-InstantSampleResult BuildInstantBlockSample(ClientContext &context, DataTable &table,
-                                            const vector<StorageIndex> &column_ids,
-                                            const vector<LogicalType> &column_types, idx_t target_rows,
-                                            idx_t target_windows, bool collect_timing, bool snapshot_safe,
-                                            const Expression *local_predicate, std::mt19937_64 &random);
 
 } // namespace duckdb

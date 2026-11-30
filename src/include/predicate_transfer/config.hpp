@@ -13,13 +13,6 @@ enum class RPTSamplingMode : uint8_t { PREPARED, INSTANT };
 //! equality-domain transfer when its exact join-key domain has not shrunk.
 enum class RPTExcitationMode : uint8_t { TABLE_SIZE, JOIN_KEY_NDV };
 
-enum class RPTInstantAccessMode : uint8_t {
-	//! Many small, stratified reads. Best when the base table is already resident.
-	SCATTERED,
-	//! A few block-aligned windows with explicit prefetch. Best for cold storage.
-	BLOCK
-};
-
 struct RPTSamplingConfig {
 	//! Retain common raw samples and independently profile pending filters.
 	bool filter_profiling = false;
@@ -27,8 +20,8 @@ struct RPTSamplingConfig {
 	double filter_cost_rows_per_ms = 2.0e6 / 60.0;
 	//! Maximum random rows evaluated per in-memory CDC snapshot; smaller CDCs use all rows.
 	idx_t in_memory_sample_size = 4096;
-	//! Target rows for prepared, block, and Parquet samples. Scattered instant
-	//! sampling uses its explicit access-point shape below.
+	//! Target rows for prepared and Parquet samples. Native instant sampling
+	//! uses the access-point count and width below.
 	idx_t target_rows = 10000;
 	//! Query-local sampling is the default; prepared samples are opt-in.
 	RPTSamplingMode mode = RPTSamplingMode::INSTANT;
@@ -38,18 +31,13 @@ struct RPTSamplingConfig {
 	//! Keep prepared samples in DuckDB's ObjectCache after loading them.
 	bool prepared_memory_cache = true;
 
-	//! Physical access policy used by instant sampling for native DuckDB storage.
-	RPTInstantAccessMode instant_access = RPTInstantAccessMode::SCATTERED;
 	//! Read the active transaction snapshot instead of narrow base-column ranges.
 	//! Direct reads deliberately ignore update/delete overlays and transaction-local
 	//! rows because samples guide only optimization; formal execution still uses MVCC.
 	bool instant_snapshot = false;
-	//! The scattered policy reads 256 stratified points x 32 contiguous rows.
+	//! Native instant sampling reads contiguous rows at stratified access points.
 	idx_t instant_access_points = 256;
 	idx_t instant_rows_per_access = 32;
-	//! The block policy reads a small number of aligned windows and samples rows
-	//! inside each window after I/O. Parquet is always sampled by row group.
-	idx_t instant_block_windows = 16;
 	idx_t instant_parquet_row_groups = 8;
 	//! Reproducible seed mixed with stable table identity. Seed 2 is the
 	//! cross-workload-validated release configuration.

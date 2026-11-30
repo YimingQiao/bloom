@@ -280,34 +280,19 @@ static bool ConfigureInstantParquetSample(ClientContext &context, LogicalGet &ge
 	plan.selected_row_groups =
 	    MinValue<idx_t>(target_rows, MinValue<idx_t>(target_row_groups, sampleable_partitions.size()));
 	std::mt19937_64 random(seed);
-	auto selected_positions = SelectStratifiedExactlyK(sampleable_partitions.size(), plan.selected_row_groups, random);
-	vector<idx_t> selected;
-	selected.reserve(selected_positions.size());
-	for (auto position : selected_positions) {
-		selected.push_back(sampleable_partitions[position]);
-	}
-	plan.candidate_rows = 0;
-	for (auto partition_index : selected) {
-		plan.candidate_rows += row_groups[partition_index].row_count;
-	}
-	if (plan.candidate_rows == 0) {
-		return false;
+	auto selected = SelectStratifiedExactlyK(sampleable_partitions.size(), plan.selected_row_groups, random);
+	vector<idx_t> remaining_capacities;
+	remaining_capacities.reserve(selected.size());
+	for (auto &position : selected) {
+		position = sampleable_partitions[position];
+		const auto capacity = row_groups[position].row_count;
+		plan.candidate_rows += capacity;
+		remaining_capacities.push_back(capacity - 1);
 	}
 
-	auto actual_target = MinValue(target_rows, plan.candidate_rows);
-	vector<idx_t> capacities;
-	capacities.reserve(selected.size());
-	for (auto partition_index : selected) {
-		capacities.push_back(row_groups[partition_index].row_count);
-	}
+	const auto actual_target = MinValue(target_rows, plan.candidate_rows);
 	vector<idx_t> quotas(selected.size(), 1);
 	if (actual_target > selected.size()) {
-		vector<idx_t> remaining_capacities;
-		remaining_capacities.reserve(capacities.size());
-		for (auto capacity : capacities) {
-			D_ASSERT(capacity > 0);
-			remaining_capacities.push_back(capacity - 1);
-		}
 		auto extra_quotas = AllocateProportionalQuotas(remaining_capacities, actual_target - selected.size());
 		for (idx_t i = 0; i < quotas.size(); i++) {
 			quotas[i] += extra_quotas[i];

@@ -33,8 +33,8 @@ quality remain explanatory metrics, not substitutes for this comparison.
 - **Instant:** no maintained sample. Warm data uses 256 x 32 stratified native
   accesses with an internal task limit of eight; cold data uses 16 block-aligned
   windows with an internal task limit of four. Seed 2 is fixed for
-  reproducibility. `instant/scattered` and `instant/block` remain public access
-  policies; task fan-out is not user-configurable.
+  reproducibility. The recorded build exposed both access policies. Task fan-out
+  was internal.
 
 ## Data states
 

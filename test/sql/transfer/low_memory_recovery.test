@@ -39,9 +39,6 @@ statement ok
 SET bloom_sample_mode = 'instant';
 
 statement ok
-SET bloom_instant_access = 'scattered';
-
-statement ok
 SET bloom_instant_access_points = 4;
 
 statement ok
@@ -580,9 +577,6 @@ statement ok con1
 SET bloom_sample_mode = 'instant';
 
 statement ok con1
-SET bloom_instant_access = 'scattered';
-
-statement ok con1
 SET bloom_instant_access_points = 4;
 
 statement ok con1
@@ -674,9 +668,6 @@ SET enable_bloom = true;
 
 statement ok con2
 SET bloom_sample_mode = 'instant';
-
-statement ok con2
-SET bloom_instant_access = 'scattered';
 
 statement ok con2
 SET bloom_instant_access_points = 4;
