@@ -251,7 +251,8 @@ void ExcitationGraphManager::PrepareSourceTable(idx_t source_table_id,
 	if (state_.HasCardinality(source_table_id)) {
 		estimated_rows = static_cast<idx_t>(state_.Cardinality(source_table_id));
 	}
-	executor_.EnsureMaterialized(*op, required, estimated_rows, reserve_collection, estimator_->ReleaseSample(*op));
+	estimator_->ReleaseSample(*op);
+	executor_.EnsureMaterialized(*op, required, estimated_rows, reserve_collection);
 }
 
 // Each term tests one source domain against one receiver column. Combining the
@@ -479,18 +480,12 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 
 		auto &dest_filters = cascade_filters_[activation.edge->destination];
 		bool subsumed = false;
-		auto prefix = dynamic_cast<DuckDBPrefixRangeFilterAdapter *>(activation.filter.get());
 		for (auto it = dest_filters.begin(); it != dest_filters.end();) {
 			// Result-expression containment proves filter
 			// containment only for exact filters, not Bloom acceptance domains.
 			if (it->bindings != activation.sorted_dst || (!it->filter->IsExact() || !activation.filter->IsExact())) {
 				++it;
 				continue;
-			}
-			auto prior_prefix = dynamic_cast<DuckDBPrefixRangeFilterAdapter *>(it->filter.get());
-			if (prefix && prior_prefix && prefix->SameSingleton(*prior_prefix)) {
-				subsumed = true;
-				break;
 			}
 			const bool new_implies_old = state_.Lineage().ImpliesCached(activation.snapshot, it->lineage);
 			const bool old_implies_new = state_.Lineage().ImpliesCached(it->lineage, activation.snapshot);
@@ -547,30 +542,10 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 		}
 		cf.lineage = std::move(activation.snapshot);
 		cf.probe = activation.filter;
-		shared_ptr<RPTFilter> replaced;
-		auto bloom = dynamic_cast<DuckDBBloomFilterAdapter *>(cf.probe.get());
-		if (bloom && !table_operator_manager.IsRuntimeCTEInput(activation.edge->destination)) {
-			for (auto &prior : dest_filters) {
-				auto other = dynamic_cast<DuckDBBloomFilterAdapter *>(prior.probe.get());
-				if (!other || prior.bindings != cf.bindings) {
-					continue;
-				}
-				const auto bytes = MaxValue(bloom->MemoryUsage(), other->MemoryUsage());
-				if (FitsMemoryBudget(RetainedMemoryUsage(), bytes)) {
-					cf.probe = make_shared_ptr<DuckDBBloomFilterAdapter>(context, *other, *bloom);
-					// Originals remain available for lineage and sharing. Only the latest
-					// intersection occupies additional memory for this receiver.
-					auto previous_bytes = prior.probe == prior.filter ? 0 : other->MemoryUsage();
-					filter_memory_used_ = SaturatingAdd(filter_memory_used_ - previous_bytes, bytes);
-					replaced = std::move(prior.probe);
-				}
-				break;
-			}
-		}
 		auto *dest_op = table_operator_manager.GetTableOperator(activation.edge->destination);
 		auto *scanner = dest_op ? executor_.Find(*dest_op) : nullptr;
 		if (scanner) {
-			scanner->AddFilter(cf.bindings, cf.probe, filter_identity, replaced.get());
+			scanner->AddFilter(cf.bindings, cf.probe, filter_identity);
 		}
 		dest_filters.push_back(std::move(cf));
 		equality_domains_.MarkApplied(activation.sorted_dst.front(), domain_observation);

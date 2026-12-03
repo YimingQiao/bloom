@@ -23,9 +23,8 @@ void TableScanner::SetRequiredColumns(const column_binding_set_t &bindings) {
 	materialization_.SetRequiredColumns(bindings);
 }
 
-void TableScanner::Materialize(optional_idx estimated_rows, const std::function<bool(idx_t)> &reserve_collection,
-                               const vector<column_t> &scan_filter_order) {
-	materialization_.Materialize(filters_, estimated_rows, reserve_collection, scan_filter_order);
+void TableScanner::Materialize(optional_idx estimated_rows, const std::function<bool(idx_t)> &reserve_collection) {
+	materialization_.Materialize(filters_, estimated_rows, reserve_collection);
 }
 
 void TableScanner::AddFilter(ColumnBinding binding, shared_ptr<RPTFilter> filter, size_t identity_hash) {

@@ -29,8 +29,7 @@ public:
 
 	void SetRequiredColumns(const column_binding_set_t &bindings);
 	void Materialize(ScannerFilterSet &filters, optional_idx estimated_rows = optional_idx(),
-	                 const std::function<bool(idx_t)> &reserve_collection = {},
-	                 const vector<column_t> &scan_filter_order = {});
+	                 const std::function<bool(idx_t)> &reserve_collection = {});
 
 	void InitScanChunk(DataChunk &chunk) const;
 	bool Scan(DataChunk &chunk);

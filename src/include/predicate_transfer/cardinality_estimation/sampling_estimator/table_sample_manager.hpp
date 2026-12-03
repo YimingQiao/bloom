@@ -48,7 +48,6 @@ public:
 		vector<column_t> sample_column_positions;
 		//! Storage columns represented by the narrow view, in the same order.
 		vector<column_t> needed_storage_columns;
-		vector<column_t> scan_filter_order;
 		//! Query binding of each narrow-view column, aligned with both vectors.
 		vector<ColumnBinding> output_bindings;
 
@@ -76,14 +75,8 @@ public:
 	optional_idx TryGetExactLocalCardinality(const Entry &sample, const LogicalOperator &op) const;
 	void EnsureLocalFilter(Entry &sample, const LogicalOperator &op);
 	idx_t MemoryUsage() const;
-	vector<column_t> ReleaseSample(const LogicalOperator &op) {
-		auto it = entries_.find(&op);
-		if (it == entries_.end()) {
-			return {};
-		}
-		auto order = std::move(it->second.scan_filter_order);
-		entries_.erase(it);
-		return order;
+	void ReleaseSample(const LogicalOperator &op) {
+		entries_.erase(&op);
 	}
 
 private:

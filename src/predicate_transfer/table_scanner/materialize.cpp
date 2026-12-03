@@ -1,7 +1,6 @@
 #include "predicate_transfer/table_scanner/materialization.hpp"
 #include "predicate_transfer/rpt_result_collector.hpp"
 #include "predicate_transfer/table_scanner/filter_set.hpp"
-#include "predicate_transfer/table_scanner/index_scan.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/selection_vector.hpp"
@@ -12,7 +11,6 @@
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_profiler.hpp"
-#include "duckdb/optimizer/expression_heuristics.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -353,7 +351,6 @@ static void LogMaterializePlan(LogicalOperator &plan, const char *phase) {
 			std::cerr << (named ? table->GetColumns().GetColumn(LogicalIndex(idx)).Name() : "rowid") << " ";
 		}
 		std::cerr << ") filter_columns=" << get.table_filters.FilterCount() << '\n';
-		vector<string> filter_labels;
 		for (auto &filter_entry : get.table_filters) {
 			auto projection_idx = filter_entry.GetIndex().GetIndex();
 			string column_name = "?";
@@ -369,7 +366,6 @@ static void LogMaterializePlan(LogicalOperator &plan, const char *phase) {
 				}
 			}
 			auto &filter = filter_entry.Filter().Cast<ExpressionFilter>();
-			filter_labels.push_back(column_name + ":" + filter.ToString(column_name));
 			std::cerr << "        [MaterializeScanFilter] phase=" << phase << " projection=" << projection_idx
 			          << " storage=";
 			if (storage_idx == DConstants::INVALID_INDEX) {
@@ -379,14 +375,7 @@ static void LogMaterializePlan(LogicalOperator &plan, const char *phase) {
 			}
 			std::cerr << " column=" << column_name << " expr=" << filter.ToString(column_name) << '\n';
 		}
-		auto initial_order = ExpressionHeuristics::GetInitialOrder(get.table_filters);
-		std::cerr << "        [MaterializeInitialFilterOrder] phase=" << phase << " order=(";
-		for (auto filter_idx : initial_order) {
-			if (filter_idx < filter_labels.size()) {
-				std::cerr << filter_labels[filter_idx] << " ";
-			}
-		}
-		std::cerr << ")\n";
+
 	}
 	LogResidualFilters(plan, phase);
 }
@@ -551,8 +540,7 @@ static void CopyLiveScanFilters(LogicalOperator &source, LogicalOperator &copy) 
 	}
 }
 void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx estimated_rows,
-                                       const std::function<bool(idx_t)> &reserve_collection,
-                                       const vector<column_t> &scan_filter_order) {
+                                       const std::function<bool(idx_t)> &reserve_collection) {
 	auto total_start = MaterializeClock::now();
 	auto log_timing = LogEnabled();
 	// Already-materialized CHUNK_GET leaves are set up in the constructor;
@@ -574,7 +562,6 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 	// table_index matches a filter binding. Removes pushed entries from
 	// the filter set; remaining entries stay and will be applied in-memory by
 	// Scan() / Compact() after execution.
-	TryInstallRPTIndexScan(context_, *plan_copy, filters.Entries(), estimated_rows);
 	filters.Pushdown(plan_copy);
 	auto inject_end = MaterializeClock::now();
 
@@ -654,25 +641,6 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 		output_bindings_ = plan_copy->GetColumnBindings();
 	}
 
-	// Filter projection indices may change during column pruning. Resolve the
-	// profiled storage columns against the final private scan.
-	if (scan_filter_order.size() > 1) {
-		auto *scan = ScannerFilterSet::GetPushdownScan(*plan_copy);
-		if (scan && scan->table_filters.FilterCount() > 1) {
-			vector<ProjectionIndex> order;
-			for (auto column : scan_filter_order) {
-				for (auto &entry : scan->table_filters) {
-					auto &id = scan->GetColumnIds()[entry.GetIndex().GetIndex()];
-					if (!id.IsVirtualColumn() && !id.IsPushdownExtract() && id.GetPrimaryIndex() == column) {
-						order.push_back(entry.GetIndex());
-					}
-				}
-			}
-			if (order.size() == scan->table_filters.FilterCount()) {
-				scan->table_filters.initial_order = std::move(order);
-			}
-		}
-	}
 	auto late_materialization_end = MaterializeClock::now();
 
 	if (log_timing) {

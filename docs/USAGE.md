@@ -2,27 +2,10 @@
 
 [Back to Bloom](../README.md)
 
-## Index access during transfer
-
-Bloom can materialize a native DuckDB table through its ART index when a received
-PrefixRangeFilter contains fewer than 2,048 distinct exact keys and SSPT's current
-estimate is fewer than 2,048 output rows. Both limits are strict. This changes the
-access path, not SSPT's table-selection order.
-
-The path currently supports integral keys and a matching single-column ART index.
-Approximate filters, composite/expression indexes, and missing output estimates
-retain the normal scan path. Exact keys are enumerated from the PrefixRangeFilter;
-an approximate Bloom filter cannot supply them.
-
-Native ART lookup produces a contiguous row-ID array, which is sorted and
-deduplicated before native Fetch reads the required columns. All query predicates
-and received filters are still evaluated. Index deltas, visibility, and local
-storage use DuckDB's native mechanisms. The output threshold is an estimate, not
-a runtime cap: an underestimated result can make this path expensive, and there
-is no match-count fallback to a full scan.
-
-With `bloom_log_transfer_steps=true`, `BloomIndexSelect` records the chosen table
-and output estimate; `BloomIndexScan` records exact key and candidate row counts.
+Bloom on `main` builds against upstream DuckDB v2.0.0. The
+`experiment/duckdb2.0-pro` branch pins the modified DuckDB used for
+experiments with ART Fetch, scan predicate order hints, Bloom bitmap
+intersection, and parallel hash joins during predicate transfer.
 
 ## Filter profiling
 
@@ -71,7 +54,6 @@ It multiplies each filter's measured per-row cost by the estimated rows reaching
 that filter. Intersections of the observed pass bitmaps preserve correlations.
 For up to 16 filters it computes the lowest estimated cost over all orders.
 For larger sets it greedily chooses the lowest cost per additional row rejected.
-The profile also seeds the initial filter order of private materialization scans when all scan filter columns can be matched. DuckDB continues to adapt their order during execution.
 
 The estimate covers predicate evaluation. Acquisition, decoding, bitmap
 bookkeeping and output materialization are excluded. A new materialized

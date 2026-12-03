@@ -20,9 +20,8 @@ public:
 	virtual double FilterTimeMS() const {
 		return 0;
 	}
-	//! Release the base sample and return its profiled storage-column order, if available.
-	virtual vector<column_t> ReleaseSample(const LogicalOperator &op) {
-		return {};
+	//! Release the base sample when the table is selected for processing.
+	virtual void ReleaseSample(const LogicalOperator &op) {
 	}
 	//! Memory retained by query-local samples and their filtered views.
 	virtual idx_t MemoryUsage() const = 0;

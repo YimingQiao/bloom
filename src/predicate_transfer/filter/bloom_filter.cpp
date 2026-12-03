@@ -106,14 +106,6 @@ DuckDBBloomFilterAdapter::DuckDBBloomFilterAdapter(ClientContext &context_p, con
 	memory_usage_ = 64 + BloomFilter::GetNumberOfSectors(est_num_rows) * sizeof(uint64_t);
 }
 
-DuckDBBloomFilterAdapter::DuckDBBloomFilterAdapter(ClientContext &context, const DuckDBBloomFilterAdapter &left,
-                                                   const DuckDBBloomFilterAdapter &right)
-    : memory_usage_(MaxValue(left.MemoryUsage(), right.MemoryUsage())) {
-	D_ASSERT(left.IsValid() && right.IsValid());
-	bf_.InitializeIntersection(context, left.bf_, right.bf_);
-	SetValid();
-}
-
 int DuckDBBloomFilterAdapter::Lookup(DataChunk &chunk, const vector<idx_t> &bound_cols_applied,
                                      SelectionVector &results, size_t &result_count) const {
 	int count = static_cast<int>(chunk.size());
@@ -228,16 +220,6 @@ void DuckDBPrefixRangeFilterAdapter::SetValid() {
 		build_state_.reset();
 	}
 	RPTFilter::SetValid();
-}
-
-bool DuckDBPrefixRangeFilterAdapter::SameSingleton(const DuckDBPrefixRangeFilterAdapter &other) const {
-	if (lower_bound_ != upper_bound_ || other.lower_bound_ != lower_bound_ || other.upper_bound_ != upper_bound_) {
-		return false;
-	}
-	// Equal bounds alone do not prove that the key was inserted.
-	vector<Value> left, right;
-	return filter_->TryGetExactValues(left, 1) && other.filter_->TryGetExactValues(right, 1) &&
-	       left.size() == 1 && right.size() == 1 && left.front() == right.front();
 }
 
 size_t DuckDBPrefixRangeFilterAdapter::Hash() const {

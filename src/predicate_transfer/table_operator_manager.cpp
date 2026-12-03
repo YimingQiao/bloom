@@ -6,6 +6,7 @@
 #include "predicate_transfer/join_graph/filter_target.hpp"
 #include "predicate_transfer/table_operator_manager.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -88,6 +89,14 @@ const char *OptimizerExecutionUnsafeReason(const LogicalOperator &op, ClientCont
 		bool prefers_iejoin = range_count >= 2 && Settings::Get<PreferRangeJoinsSetting>(context);
 		if (range_count > 0 && (!has_equality || prefers_iejoin)) {
 			return "logical_range_join_may_require_active_executor";
+		}
+
+		auto thread_count = TaskScheduler::GetScheduler(context).NumberOfThreads();
+		if (has_equality && (thread_count > 1 || context.config.verify_parallelism)) {
+			// Equality comparisons normally become PhysicalHashJoin. Its
+			// runtime build count can trigger parallel finalize regardless of
+			// the optimizer's cardinality estimate.
+			return "logical_hash_join_may_require_active_executor";
 		}
 	}
 

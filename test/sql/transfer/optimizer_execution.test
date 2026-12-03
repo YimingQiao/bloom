@@ -59,7 +59,8 @@ WHERE a.k IN (3, 9, 14, 19, 23, 36, 45, 49);
 80	1980
 
 query I
-SELECT count(*) > 0 FROM duckdb_logs_parsed('Bloom') WHERE event = 'transfer';
+SELECT count(*) > 0 FROM duckdb_logs_parsed('Bloom')
+WHERE event = 'skipped' AND reason = 'logical_hash_join_may_require_active_executor';
 ----
 true
 
@@ -96,7 +97,8 @@ SELECT count(*) > 0 FROM duckdb_logs_parsed('Bloom') WHERE event = 'transfer';
 ----
 true
 
-# Both independent joins can participate, including the MARK-join subtree.
+# An opaque MARK-join subtree stays in DuckDB's executor. An independent
+# equality join in the same query can still use its selective input.
 statement ok
 CALL truncate_duckdb_logs();
 
