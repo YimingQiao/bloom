@@ -131,7 +131,7 @@ static unique_ptr<Expression> CTEPredicateKey(const Expression &predicate, vecto
 }
 
 void LineageTracker::RegisterCTEFilter(const Expression &expr, const vector<ColumnBinding> &bindings,
-                                      const Snapshot &acceptance) {
+                                       const Snapshot &acceptance) {
 	vector<ColumnBinding> columns;
 	auto key = CTEPredicateKey(expr, columns);
 	if (columns == bindings && cte_domains_.emplace(*key, acceptance).second) {

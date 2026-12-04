@@ -74,8 +74,8 @@ void ExcitationGraphManager::GenerateJoinStageExecutionPlan() {
 		const bool has_filters = filters != cascade_filters_.end() && !filters->second.empty();
 		// A sender can already have evaluated an expensive local predicate.
 		// Its pruned rows need the same payload fetch or bitmap as a receiver.
-		if (!has_filters && !(op->type == LogicalOperatorType::LOGICAL_FILTER && scanner &&
-		                      scanner->IsMaterialized() && scanner->IsPruned())) {
+		if (!has_filters && !(op->type == LogicalOperatorType::LOGICAL_FILTER && scanner && scanner->IsMaterialized() &&
+		                      scanner->IsPruned())) {
 			continue;
 		}
 
@@ -308,7 +308,7 @@ public:
 	idx_t MemoryUsage() const override {
 		idx_t bytes = sizeof(*this) + terms.size() * sizeof(Term);
 		for (idx_t i = 0; i < terms.size(); ++i) {
-			if (std::none_of(terms.begin(), terms.begin() + i,
+			if (std::none_of(terms.begin(), terms.begin() + static_cast<ptrdiff_t>(i),
 			                 [&](const Term &t) { return t.filter == terms[i].filter; })) {
 				bytes += terms[i].filter->MemoryUsage();
 			}
@@ -522,7 +522,8 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 			          << " cache=" << (activation.cache_hit ? "hit" : "miss") << '\n';
 		}
 
-		auto filter_identity = activation.edge->disjunction ? activation.filter->Hash() : activation.snapshot.StableHash();
+		auto filter_identity =
+		    activation.edge->disjunction ? activation.filter->Hash() : activation.snapshot.StableHash();
 		CascadeFilter cf;
 		cf.disjunction = activation.edge->disjunction;
 		cf.bindings = activation.sorted_dst;

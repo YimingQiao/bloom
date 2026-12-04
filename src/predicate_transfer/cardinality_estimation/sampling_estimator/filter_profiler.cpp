@@ -124,7 +124,7 @@ double SampleFilterProfiler::EstimateLocalEvaluationNS(const vector<idx_t> &filt
 	auto rank = [&](idx_t id) {
 		auto &observation = observations_[id];
 		auto rejected = SampleSize() - observation.passed;
-		return rejected ? observation.evaluation_ns / rejected : std::numeric_limits<double>::infinity();
+		return rejected ? observation.evaluation_ns / double(rejected) : std::numeric_limits<double>::infinity();
 	};
 	std::stable_sort(local.begin(), local.end(), [&](idx_t a, idx_t b) { return rank(a) < rank(b); });
 	// Accumulate each prefix once instead of recomputing its full conjunction
@@ -179,7 +179,7 @@ double SampleFilterProfiler::EstimateEvaluationNS(const vector<idx_t> &filters, 
 		if (!deferred.empty()) {
 			auto survivors = Count(distinct);
 			for (auto id : deferred) {
-				cached_cost_ += observations_[id].evaluation_ns * double(survivors) / SampleSize();
+				cached_cost_ += observations_[id].evaluation_ns * double(survivors) / double(SampleSize());
 				cached_order_.push_back(id);
 			}
 		}
@@ -253,8 +253,8 @@ double SampleFilterProfiler::ComputeOrder(const vector<idx_t> &filters, vector<i
 				if (mask & bit) {
 					continue;
 				}
-				auto cost = observations_[filters[i]].evaluation_ns * double(survivors[mask]) / rows +
-				            best[mask | bit];
+				auto cost =
+				    observations_[filters[i]].evaluation_ns * double(survivors[mask]) / double(rows) + best[mask | bit];
 				if (cost < best[mask]) {
 					best[mask] = cost;
 					if (order) {
@@ -286,7 +286,7 @@ double SampleFilterProfiler::ComputeOrder(const vector<idx_t> &filters, vector<i
 		for (idx_t i = 0; i < remaining.size(); i++) {
 			prefix.back() = remaining[i];
 			auto passed = Count(prefix);
-			auto rank = input > passed ? observations_[remaining[i]].evaluation_ns / (input - passed)
+			auto rank = input > passed ? observations_[remaining[i]].evaluation_ns / double(input - passed)
 			                           : std::numeric_limits<double>::infinity();
 			if (!i || rank < lowest) {
 				selected = i;
@@ -295,9 +295,9 @@ double SampleFilterProfiler::ComputeOrder(const vector<idx_t> &filters, vector<i
 			}
 		}
 		prefix.back() = remaining[selected];
-		total += observations_[prefix.back()].evaluation_ns * double(input) / rows;
+		total += observations_[prefix.back()].evaluation_ns * double(input) / double(rows);
 		input = output;
-		remaining.erase(remaining.begin() + selected);
+		remaining.erase(remaining.begin() + static_cast<ptrdiff_t>(selected));
 	}
 	if (order) {
 		*order = std::move(prefix);
@@ -349,7 +349,7 @@ void SampleFilterProfiler::Log(const string &table, const vector<idx_t> &filters
 		          << " kind=" << (observation.columns.empty() ? "local" : "transfer") << " pass=" << observation.passed
 		          << " input_after_others=" << input_after_others << " additional_reject=" << input_after_others - joint
 		          << " eval_us=" << observation.evaluation_ns / 1000.0
-		          << " ns_per_row=" << (SampleSize() ? observation.evaluation_ns / SampleSize() : 0)
+		          << " ns_per_row=" << (SampleSize() ? observation.evaluation_ns / double(SampleSize()) : 0)
 		          << " expression=" << std::quoted(observation.description) << '\n';
 	}
 }

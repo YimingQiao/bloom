@@ -199,7 +199,7 @@ void ExcitationGraphManager::EstimateFilterMemory(idx_t rows, const vector<share
 		bool track_exact_domain = config.excitation_mode == RPTExcitationMode::JOIN_KEY_NDV &&
 		                          sorted_bindings.size() == 1 && edge->dest_columns.size() == 1 &&
 		                          equality_domains_.Tracks(sorted_bindings.front(), edge->dest_columns.front());
-		reserve_spec(std::move(sorted_bindings),std::move(sorted_types),track_exact_domain);
+		reserve_spec(std::move(sorted_bindings), std::move(sorted_types), track_exact_domain);
 	}
 
 	auto thread_count = MaxValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfThreads(), 1);
@@ -412,9 +412,11 @@ static void FindRankedScans(LogicalTopN &top, unordered_set<const LogicalOperato
 	}
 	auto &join = node.Cast<LogicalComparisonJoin>();
 	if (join.join_type != JoinType::INNER || join.conditions.empty() ||
-	    !std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &cond) {
-		    return cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL;
-	    }) || BelowProjectionsAndFilters(*join.children[0]).type != LogicalOperatorType::LOGICAL_GET ||
+	    !std::all_of(join.conditions.begin(), join.conditions.end(),
+	                 [](const JoinCondition &cond) {
+		                 return cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL;
+	                 }) ||
+	    BelowProjectionsAndFilters(*join.children[0]).type != LogicalOperatorType::LOGICAL_GET ||
 	    BelowProjectionsAndFilters(*join.children[1]).type != LogicalOperatorType::LOGICAL_GET) {
 		return;
 	}
@@ -497,7 +499,7 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 			}
 		}
 		if (scan_count > 1) {
-			small_table_cutoff = std::min(2048.0, std::exp(log_sum / scan_count) / 2);
+			small_table_cutoff = std::min(2048.0, std::exp(log_sum / double(scan_count)) / 2);
 		}
 	}
 
@@ -528,7 +530,8 @@ void ExcitationGraphManager::InitializeWorkingSet() {
 			// Sampling a CTE scan would execute it without its producer. Use
 			// DuckDB's estimate only for reporting; never activate this input.
 			init_lineage(table_id);
-			state_.AddTable(table_id, op.estimated_cardinality, op.estimated_cardinality, false);
+			auto rows = double(op.estimated_cardinality);
+			state_.AddTable(table_id, rows, rows, false);
 			continue;
 		}
 
@@ -712,7 +715,8 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 			for (auto &filter : filters->second) {
 				vector<unique_ptr<Expression>> args;
 				for (auto binding : filter.bindings) {
-					args.push_back(make_uniq<BoundColumnRefExpression>(types[binding.column_index.GetIndex()], binding));
+					args.push_back(
+					    make_uniq<BoundColumnRefExpression>(types[binding.column_index.GetIndex()], binding));
 				}
 				auto retained = RetainFilterForExecution(filter.filter);
 				// Consumers combine their predicates with OR, which requests both
@@ -723,21 +727,23 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 		}
 		unordered_set<idx_t> changed;
 		PruneDependentUnnestDemand(*cte, predicates);
-		PushCTEPredicates(cte->children[0], predicates, config.log_transfer_steps,
-		                  [&](LogicalOperator &input, const Expression &condition, bool on_scan) {
-			auto table = TableOperatorManager::GetScalarTableIndex(input);
-			if (input.type == LogicalOperatorType::LOGICAL_CTE_REF) {
-				pending.insert(input.Cast<LogicalCTERef>().cte_index);
-				return;
-			}
-			auto *op = table_operator_manager.GetTableOperator(table);
-			// A wrapper above a bare GET is outside the SSPT scanner. Only
-			// claim a condition the source actually enforces when it sends.
-			if (op && state_.HasCardinality(table) && (on_scan || op != &input) &&
-			    state_.Lineage().ReceiveCTEPredicate(table, condition, true)) {
-				changed.insert(table);
-			}
-		}, &forwarded);
+		PushCTEPredicates(
+		    cte->children[0], predicates, config.log_transfer_steps,
+		    [&](LogicalOperator &input, const Expression &condition, bool on_scan) {
+			    auto table = TableOperatorManager::GetScalarTableIndex(input);
+			    if (input.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+				    pending.insert(input.Cast<LogicalCTERef>().cte_index);
+				    return;
+			    }
+			    auto *op = table_operator_manager.GetTableOperator(table);
+			    // A wrapper above a bare GET is outside the SSPT scanner. Only
+			    // claim a condition the source actually enforces when it sends.
+			    if (op && state_.HasCardinality(table) && (on_scan || op != &input) &&
+			        state_.Lineage().ReceiveCTEPredicate(table, condition, true)) {
+				    changed.insert(table);
+			    }
+		    },
+		    &forwarded);
 		for (auto table : changed) {
 			auto *op = table_operator_manager.GetTableOperator(table);
 			if (executor_.IsMaterialized(*op)) {
@@ -752,7 +758,7 @@ void ExcitationGraphManager::ForwardCTEFilters(const vector<shared_ptr<GraphEdge
 			}
 			auto estimate = estimator_->Estimate(*op, direct);
 			state_.SetFilterTime(table, estimator_->FilterTimeMS());
-			state_.UpdateCardinality(table, estimate, config.excitation_threshold);
+			state_.UpdateCardinality(table, double(estimate), config.excitation_threshold);
 		}
 	}
 }
@@ -866,7 +872,7 @@ void ExcitationGraphManager::ResumeCTE(MaterializedCTELifter &lifter, Materializ
 		}
 		auto rows = scan->collection->Count();
 		auto estimated = &vertex == scan ? rows : estimator_->Estimate(vertex);
-		state_.AddTable(id, estimated, rows, true);
+		state_.AddTable(id, double(estimated), double(rows), true);
 		state_.SetFilterTime(id, &vertex == scan ? 0 : estimator_->FilterTimeMS());
 		if (log) {
 			std::cerr << "[CTE-Resume] node=" << id << " rows=" << rows << " after_outer_round=" << round
@@ -1033,9 +1039,11 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 		}
 		// An exact empty terminal can retire the whole opposite CTE, including
 		// its producer. A sparse estimate only schedules the scan for verification.
-		const bool verify_terminal = informative_candidates.empty() && source_op->type == LogicalOperatorType::LOGICAL_GET &&
+		const bool verify_terminal =
+		    informative_candidates.empty() && source_op->type == LogicalOperatorType::LOGICAL_GET &&
 		    !executor_.IsMaterialized(*source_op) && !cascade_filters_[table_id].empty() &&
-		    state_.Cardinality(table_id) * config.sampling.target_rows <= ComputeBaseTableRows(*source_op) &&
+		    state_.Cardinality(table_id) * double(config.sampling.target_rows) <=
+		        double(ComputeBaseTableRows(*source_op)) &&
 		    std::any_of(neighbor_matrix.at(table_id).begin(), neighbor_matrix.at(table_id).end(),
 		                [&](const auto &neighbor) { return table_operator_manager.IsRuntimeCTEInput(neighbor.first); });
 		if (informative_candidates.empty() && !verify_terminal) {
@@ -1197,7 +1205,7 @@ void ExcitationGraphManager::ExecuteTransfer(MaterializedCTELifter &lifter) {
 		// Compare future estimates against the rows actually used to build the filter.
 		// A cache hit can leave pending filters unapplied to the stored collection.
 		auto exact_count = source_scanner && source_scanner->IsMaterialized() && !source_scanner->NeedsCompaction();
-		state_.CommitBaseline(table_id, exact_count ? source_scanner->Count() : estimated_source_card);
+		state_.CommitBaseline(table_id, exact_count ? double(source_scanner->Count()) : estimated_source_card);
 		double round_bf = bloom_timing ? elapsed_ms(t_bf, SteadyClock::now()) : 0;
 		bf_ms += round_bf;
 		if (effective_candidates.empty()) {

@@ -15,8 +15,7 @@ namespace {
 // its original plan back before execution. Native passes cannot enter the boundary.
 class PostTransferInput : public LogicalCTERef {
 public:
-	PostTransferInput(TableIndex id, LogicalOperator &input)
-	    : LogicalCTERef(id, id, input.types, {}), input(input) {
+	PostTransferInput(TableIndex id, LogicalOperator &input) : LogicalCTERef(id, id, input.types, {}), input(input) {
 	}
 	vector<ColumnBinding> GetColumnBindings() override {
 		return input.GetColumnBindings();
@@ -30,6 +29,7 @@ public:
 		}
 		return indexes;
 	}
+
 private:
 	LogicalOperator &input;
 };
@@ -40,8 +40,10 @@ bool CanChangeJoin(LogicalOperator &op) {
 	}
 	auto &join = op.Cast<LogicalComparisonJoin>();
 	return !join.filter_pushdown &&
-	       (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT) &&
-	       !join.conditions.empty() && std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &c) {
+	       (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT ||
+	        join.join_type == JoinType::RIGHT) &&
+	       !join.conditions.empty() &&
+	       std::all_of(join.conditions.begin(), join.conditions.end(), [](const JoinCondition &c) {
 		       return c.IsComparison() && c.GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
 		              c.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 		              c.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
@@ -102,9 +104,8 @@ bool OptimizeRegion(Optimizer &optimizer, LogicalOperator &plan, const reference
 	bool positional = false;
 	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](unique_ptr<Expression> *expr) {
 		if (*expr) {
-			ExpressionIterator::EnumerateExpression(*expr, [&](Expression &e) {
-				positional |= e.GetExpressionType() == ExpressionType::BOUND_REF;
-			});
+			ExpressionIterator::EnumerateExpression(
+			    *expr, [&](Expression &e) { positional |= e.GetExpressionType() == ExpressionType::BOUND_REF; });
 		}
 	});
 	if (positional) {
@@ -134,7 +135,8 @@ bool OptimizeRegion(Optimizer &optimizer, LogicalOperator &plan, const reference
 		        JoinTypeToString(root->Cast<LogicalComparisonJoin>().join_type).c_str(),
 		        root->children[0]->GetName().c_str(), root->children[1]->GetName().c_str());
 	}
-	const auto prior_rows = root->has_estimated_cardinality ? optional_idx(root->estimated_cardinality) : optional_idx();
+	const auto prior_rows =
+	    root->has_estimated_cardinality ? optional_idx(root->estimated_cardinality) : optional_idx();
 	SavedInputs originals;
 	JoinOrderOptimizer order(optimizer.context);
 	for (auto slot : inputs) {
@@ -171,8 +173,8 @@ bool OptimizeRegion(Optimizer &optimizer, LogicalOperator &plan, const reference
 }
 
 optional_ptr<const RelationStats> OptimizeRegions(Optimizer &optimizer, LogicalOperator &op,
-                                                   reference_set_t<LogicalOperator> &updated, PostTransferStats &stats,
-                                                   bool log_steps) {
+                                                  reference_set_t<LogicalOperator> &updated, PostTransferStats &stats,
+                                                  bool log_steps) {
 	vector<reference<const RelationStats>> children;
 	for (auto &child : op.children) {
 		auto child_stats = OptimizeRegions(optimizer, *child, updated, stats, log_steps);
@@ -187,7 +189,8 @@ optional_ptr<const RelationStats> OptimizeRegions(Optimizer &optimizer, LogicalO
 		op.SetEstimatedCardinality(op.children[0]->estimated_cardinality);
 		updated.insert(op);
 		if (log_steps) {
-			fprintf(stderr, "[Bloom-PostTransfer] projection rows=%llu\n", static_cast<unsigned long long>(op.estimated_cardinality));
+			fprintf(stderr, "[Bloom-PostTransfer] projection rows=%llu\n",
+			        static_cast<unsigned long long>(op.estimated_cardinality));
 		}
 	}
 	if (!result || !result->stats_initialized || !result->MatchesBindings(op.GetColumnBindings())) {
@@ -206,8 +209,8 @@ optional_ptr<const RelationStats> OptimizeRegions(Optimizer &optimizer, LogicalO
 
 } // namespace
 
-void OptimizePostTransferJoins(Optimizer &optimizer, LogicalOperator &plan, const reference_set_t<LogicalOperator> &transfer_inputs,
-                               bool log_steps) {
+void OptimizePostTransferJoins(Optimizer &optimizer, LogicalOperator &plan,
+                               const reference_set_t<LogicalOperator> &transfer_inputs, bool log_steps) {
 	if (optimizer.OptimizerDisabled(OptimizerType::JOIN_ORDER) &&
 	    optimizer.OptimizerDisabled(OptimizerType::BUILD_SIDE_PROBE_SIDE)) {
 		return;

@@ -237,8 +237,8 @@ static void CTEHandoff() {
 	}
 	auto predicate = [](ColumnBinding col, int n) -> unique_ptr<Expression> {
 		return BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
-		               make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, col),
-		               make_uniq<BoundConstantExpression>(Value::INTEGER(n)));
+		                                         make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, col),
+		                                         make_uniq<BoundConstantExpression>(Value::INTEGER(n)));
 	};
 	auto exact = tracker.MakeSnapshot(source);
 	auto bloom = tracker.NewPredicate(source);

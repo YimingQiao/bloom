@@ -91,12 +91,13 @@ void CollectCTEPredicates(LogicalOperator &consumer, TableIndex cte, CTEPredicat
 		return;
 	}
 	if (consumer.type == LogicalOperatorType::LOGICAL_FILTER) {
-		VisitLeafPredicates(consumer, LogicalOperatorType::LOGICAL_CTE_REF, [&](LogicalOperator &input, auto predicate) {
-			auto &ref = input.Cast<LogicalCTERef>();
-			if (ref.cte_index == cte) {
-				predicates[ref.table_index].push_back(std::move(predicate));
-			}
-		});
+		VisitLeafPredicates(consumer, LogicalOperatorType::LOGICAL_CTE_REF,
+		                    [&](LogicalOperator &input, auto predicate) {
+			                    auto &ref = input.Cast<LogicalCTERef>();
+			                    if (ref.cte_index == cte) {
+				                    predicates[ref.table_index].push_back(std::move(predicate));
+			                    }
+		                    });
 	}
 	for (auto &child : consumer.children) {
 		CollectCTEPredicates(*child, cte, predicates, forwarded);
@@ -146,7 +147,8 @@ void PruneDependentUnnestDemand(LogicalMaterializedCTE &cte, CTEPredicates &pred
 		return c.IsComparison() && (c.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM ||
 		                            (!mark && c.GetComparisonType() == ExpressionType::COMPARE_EQUAL));
 	});
-	if (group_key == join.conditions.end() || group_key->GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	if (group_key == join.conditions.end() ||
+	    group_key->GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
 	    group_key->GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 		return;
 	}
@@ -274,7 +276,8 @@ void PushTransferScanPredicates(LogicalOperator &root, TableOperatorManager &tab
 		return;
 	}
 	auto *child = root.children[0].get();
-	while (child->type == LogicalOperatorType::LOGICAL_PROJECTION || child->type == LogicalOperatorType::LOGICAL_FILTER) {
+	while (child->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	       child->type == LogicalOperatorType::LOGICAL_FILTER) {
 		child = child->children[0].get();
 	}
 	if (child->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
@@ -337,8 +340,9 @@ static unique_ptr<Expression> ConsumerDemand(vector<vector<unique_ptr<Expression
 	}
 	vector<unique_ptr<Expression>> alternatives;
 	for (auto &clause : clauses) {
-		clause.erase(std::remove_if(clause.begin(), clause.end(), [&](const auto &term) { return contains(common, *term); }),
-		             clause.end());
+		clause.erase(
+		    std::remove_if(clause.begin(), clause.end(), [&](const auto &term) { return contains(common, *term); }),
+		    clause.end());
 		if (clause.empty()) {
 			return conjunction(std::move(common));
 		}
@@ -350,8 +354,8 @@ static unique_ptr<Expression> ConsumerDemand(vector<vector<unique_ptr<Expression
 
 idx_t PushCTEPredicates(unique_ptr<LogicalOperator> &definition, const CTEPredicates &predicates, bool log,
                         const CTEPredicateVisitor &on_predicate, CTEPredicates *forwarded) {
-	if (predicates.empty() || std::any_of(predicates.begin(), predicates.end(),
-	                                     [](const auto &entry) { return entry.second.empty(); })) {
+	if (predicates.empty() ||
+	    std::any_of(predicates.begin(), predicates.end(), [](const auto &entry) { return entry.second.empty(); })) {
 		return 0;
 	}
 	definition->ResolveOperatorTypes();

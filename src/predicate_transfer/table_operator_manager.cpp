@@ -42,11 +42,13 @@ bool TableOperatorManager::IsPrimaryLookup(LogicalOperator &input, ColumnBinding
 			return false;
 		}
 		for (auto &expr : p.expressions) {
-			if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF || expr->Cast<BoundColumnRefExpression>().Depth()) {
+			if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+			    expr->Cast<BoundColumnRefExpression>().Depth()) {
 				return false;
 			}
 		}
-		return IsPrimaryLookup(*input.children[0], p.GetExpression(key).Cast<BoundColumnRefExpression>().Binding(), allow_filtered);
+		return IsPrimaryLookup(*input.children[0], p.GetExpression(key).Cast<BoundColumnRefExpression>().Binding(),
+		                       allow_filtered);
 	}
 	if (input.type != LogicalOperatorType::LOGICAL_GET) {
 		return false;
@@ -280,7 +282,8 @@ void TableOperatorManager::AddTableOperator(LogicalOperator &op) {
 bool TableOperatorManager::HasTransferCondition(const LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
 		auto &join = op.Cast<LogicalAnyJoin>();
-		return (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT) &&
+		return (join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT ||
+		        join.join_type == JoinType::RIGHT) &&
 		       join.condition->GetExpressionType() == ExpressionType::CONJUNCTION_OR;
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN) {
@@ -302,11 +305,11 @@ bool TableOperatorManager::HasTransferCondition(const LogicalOperator &op) {
 	default:
 		return false;
 	}
-	const bool allow_null_safe = join.join_type == JoinType::SINGLE || join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT ||
-	                             (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-	                              join.join_type == JoinType::INNER &&
-	                              (predicate_transfer_graph::IsGroupedInput(*op.children[0]) ||
-	                               predicate_transfer_graph::IsGroupedInput(*op.children[1])));
+	const bool allow_null_safe =
+	    join.join_type == JoinType::SINGLE || join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT ||
+	    (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN && join.join_type == JoinType::INNER &&
+	     (predicate_transfer_graph::IsGroupedInput(*op.children[0]) ||
+	      predicate_transfer_graph::IsGroupedInput(*op.children[1])));
 	return std::any_of(join.conditions.begin(), join.conditions.end(), [&](const JoinCondition &jc) {
 		return predicate_transfer_graph::IsColumnEquality(jc, allow_null_safe);
 	});
@@ -409,12 +412,13 @@ bool TableOperatorManager::CollectJoins(LogicalOperator &op) {
 	// A join over runtime CTE scans cannot be executed as a single table
 	// operator. Its individual consumers remain SSPT receivers even when
 	// the join uses null-safe group-key equality.
-	bool subtree_has_boundary = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-	                            (op.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER || DependsOnRuntimeCTE(op));
+	bool subtree_has_boundary =
+	    op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	    (op.Cast<LogicalComparisonJoin>().join_type == JoinType::INNER || DependsOnRuntimeCTE(op));
 	// An arbitrary inner join has no transferable equality of its own. Expose
 	// its inputs so outer equalities can restrict them before the nested loop.
-	subtree_has_boundary |= op.type == LogicalOperatorType::LOGICAL_ANY_JOIN &&
-	                        op.Cast<LogicalAnyJoin>().join_type == JoinType::INNER;
+	subtree_has_boundary |=
+	    op.type == LogicalOperatorType::LOGICAL_ANY_JOIN && op.Cast<LogicalAnyJoin>().join_type == JoinType::INNER;
 	// A comparison above a scalar join can relate its payload to the preserved input.
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER &&
 	    op.children[0]->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&

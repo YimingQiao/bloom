@@ -84,7 +84,7 @@ static unique_ptr<NativeSampleSource> PrepareNativeSampleSource(ClientContext &c
 }
 
 static void AppendNativeAccess(vector<SelectedStorageVector> &vectors, const PhysicalRowGroupSpan &span,
-                                  idx_t local_start, idx_t count, bool snapshot_safe) {
+                               idx_t local_start, idx_t count, bool snapshot_safe) {
 	for (idx_t scanned = 0; scanned < count;) {
 		const auto local_row = local_start + scanned;
 		const auto row_start = span.row_start + local_row;
@@ -113,10 +113,10 @@ static void AppendNativeAccess(vector<SelectedStorageVector> &vectors, const Phy
 } // namespace
 
 InstantSampleResult BuildInstantNativeSample(ClientContext &context, DataTable &table,
-                                                const vector<StorageIndex> &column_ids,
-                                                const vector<LogicalType> &column_types, idx_t target_access_points,
-                                                idx_t rows_per_access, bool collect_timing, bool snapshot_safe,
-                                                const Expression *local_predicate, std::mt19937_64 &random) {
+                                             const vector<StorageIndex> &column_ids,
+                                             const vector<LogicalType> &column_types, idx_t target_access_points,
+                                             idx_t rows_per_access, bool collect_timing, bool snapshot_safe,
+                                             const Expression *local_predicate, std::mt19937_64 &random) {
 	InstantSampleResult result;
 	result.source = InstantSampleSource::NATIVE;
 	auto metadata_started = std::chrono::steady_clock::now();

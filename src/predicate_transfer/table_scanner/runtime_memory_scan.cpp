@@ -12,7 +12,8 @@ struct RuntimeMemoryData : TableFunctionData {
 	vector<idx_t> positions;
 
 	RuntimeMemoryData(shared_ptr<ColumnDataCollection> rows, vector<idx_t> positions)
-	    : rows(std::move(rows)), positions(std::move(positions)) {}
+	    : rows(std::move(rows)), positions(std::move(positions)) {
+	}
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<RuntimeMemoryData>(rows, positions);
 	}
@@ -25,7 +26,9 @@ struct RuntimeMemoryData : TableFunctionData {
 struct RuntimeMemoryGlobal : GlobalTableFunctionState {
 	ColumnDataParallelScanState scan;
 	idx_t threads;
-	idx_t MaxThreads() const override { return threads; }
+	idx_t MaxThreads() const override {
+		return threads;
+	}
 };
 struct RuntimeMemoryLocal : LocalTableFunctionState {
 	ColumnDataLocalScanState scan;
@@ -49,7 +52,8 @@ unique_ptr<LocalTableFunctionState> InitMemoryLocal(ExecutionContext &context, T
 	auto local = make_uniq<RuntimeMemoryLocal>();
 	if (input.filters) {
 		for (auto &filter : *input.filters) {
-			local->filters.emplace_back(filter.GetIndex().GetIndex(), TableFilterState::Initialize(context.client, filter.Filter()));
+			local->filters.emplace_back(filter.GetIndex().GetIndex(),
+			                            TableFilterState::Initialize(context.client, filter.Filter()));
 		}
 	}
 	return std::move(local);
@@ -94,8 +98,8 @@ void ScanMemory(ClientContext &, TableFunctionInput &input, DataChunk &out) {
 } // namespace
 
 unique_ptr<LogicalOperator> MakeRuntimeMemoryGet(TableIndex index, const vector<LogicalType> &types,
-                                                vector<idx_t> positions, shared_ptr<ColumnDataCollection> rows,
-                                                shared_ptr<DynamicTableFilterSet> filters) {
+                                                 vector<idx_t> positions, shared_ptr<ColumnDataCollection> rows,
+                                                 shared_ptr<DynamicTableFilterSet> filters) {
 	TableFunction scan("bloom_memory_scan", {}, ScanMemory, nullptr, InitMemory, InitMemoryLocal);
 	scan.cardinality = [](ClientContext &, const FunctionData *bind) {
 		auto count = bind->Cast<RuntimeMemoryData>().rows->Count();
@@ -107,7 +111,7 @@ unique_ptr<LogicalOperator> MakeRuntimeMemoryGet(TableIndex index, const vector<
 	for (idx_t i = 0; i < types.size(); ++i) {
 		names.emplace_back("col" + to_string(i));
 	}
-	auto bind = make_uniq<RuntimeMemoryData>(rows, std::move(positions));
+	auto bind = make_uniq<RuntimeMemoryData>(std::move(rows), std::move(positions));
 	auto get = make_uniq<LogicalGet>(index, BoundTableFunction(scan), std::move(bind), types, std::move(names));
 	for (idx_t i = 0; i < types.size(); ++i) {
 		get->AddColumnId(i);

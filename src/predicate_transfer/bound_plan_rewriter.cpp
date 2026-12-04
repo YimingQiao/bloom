@@ -102,8 +102,10 @@ static bool HasUnusedGroupPayload(LogicalMaterializedCTE &cte) {
 		bool uses_distinct = false;
 		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*producer.expressions[i], [&](auto &ref) {
 			auto binding = ref.Binding();
-			if (binding.table_index == aggregate.aggregate_index && binding.column_index < aggregate.expressions.size()) {
-				uses_distinct |= aggregate.expressions[binding.column_index]->template Cast<BoundAggregateExpression>().IsDistinct();
+			if (binding.table_index == aggregate.aggregate_index &&
+			    binding.column_index < aggregate.expressions.size()) {
+				uses_distinct |=
+				    aggregate.expressions[binding.column_index]->template Cast<BoundAggregateExpression>().IsDistinct();
 			}
 		});
 		if (uses_distinct) {
@@ -180,7 +182,8 @@ static bool HasUnusedGroupPayload(LogicalMaterializedCTE &cte) {
 }
 
 static bool HasUnusedGroupCTE(LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && HasUnusedGroupPayload(op.Cast<LogicalMaterializedCTE>())) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+	    HasUnusedGroupPayload(op.Cast<LogicalMaterializedCTE>())) {
 		return true;
 	}
 	return std::any_of(op.children.begin(), op.children.end(), [](auto &child) { return HasUnusedGroupCTE(*child); });
@@ -295,8 +298,9 @@ static void MaskFilteredCountKey(LogicalOperator &op) {
 			continue;
 		}
 		auto &filter = aggregate.GetFilterMutable();
-		if (group.expressions.size() != 1 || group.groups.empty() || !filter || !args[0]->GetReturnType().IsIntegral() ||
-		    filter->IsVolatile() || filter->HasSubquery() || filter->HasParameter()) {
+		if (group.expressions.size() != 1 || group.groups.empty() || !filter ||
+		    !args[0]->GetReturnType().IsIntegral() || filter->IsVolatile() || filter->HasSubquery() ||
+		    filter->HasParameter()) {
 			continue;
 		}
 		auto missing = make_uniq<BoundConstantExpression>(Value(args[0]->GetReturnType()));
@@ -358,7 +362,8 @@ static void RewriteAlternativeKeyJoins(PlannerExtensionInput &input, unique_ptr<
 	auto &system = Catalog::GetSystemCatalog(input.context);
 	auto lookup = [&](const Identifier &name) {
 		return Catalog::GetEntry<ScalarFunctionCatalogEntry>(
-		    input.context, QualifiedName(system.GetName(), Identifier::DefaultSchema(), name), OnEntryNotFound::RETURN_NULL);
+		    input.context, QualifiedName(system.GetName(), Identifier::DefaultSchema(), name),
+		    OnEntryNotFound::RETURN_NULL);
 	};
 	auto make_list = lookup("list_value");
 	auto deduplicate = lookup("list_distinct");
@@ -384,7 +389,7 @@ static void RewriteAlternativeKeyJoins(PlannerExtensionInput &input, unique_ptr<
 	unnest->expressions.push_back(std::move(expr));
 	auto result = make_uniq<LogicalComparisonJoin>(join.join_type);
 	auto expanded_key = make_uniq<BoundColumnRefExpression>(common->GetReturnType(),
-	                                                       ColumnBinding(unnest->unnest_index, ProjectionIndex(0)));
+	                                                        ColumnBinding(unnest->unnest_index, ProjectionIndex(0)));
 	result->conditions.emplace_back(common->Copy(), std::move(expanded_key), ExpressionType::COMPARE_EQUAL);
 	LogicalJoin::MoveJoinState(join, *result);
 	if (result->right_projection_map.empty()) {
@@ -435,11 +440,12 @@ static void RestrictOuterMembershipInput(LogicalOperator &op) {
 		return;
 	}
 	auto &membership = join.condition->Cast<BoundSubqueryExpression>();
-	if (membership.GetSubqueryType() != SubqueryType::ANY || membership.ComparisonType() != ExpressionType::COMPARE_EQUAL ||
-	    membership.GetChildren().size() != 1 || membership.GetChildren()[0]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+	if (membership.GetSubqueryType() != SubqueryType::ANY ||
+	    membership.ComparisonType() != ExpressionType::COMPARE_EQUAL || membership.GetChildren().size() != 1 ||
+	    membership.GetChildren()[0]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
 	    membership.GetChildTargets().size() != 1 || membership.GetChildTypes() != membership.GetChildTargets() ||
-	    membership.GetChildren()[0]->GetReturnType() != membership.GetChildTargets()[0] || !membership.Subquery().plan ||
-	    !IsPlainMembershipInput(*membership.Subquery().plan)) {
+	    membership.GetChildren()[0]->GetReturnType() != membership.GetChildTargets()[0] ||
+	    !membership.Subquery().plan || !IsPlainMembershipInput(*membership.Subquery().plan)) {
 		return;
 	}
 	auto &predicate = *op.expressions[0];
@@ -490,14 +496,16 @@ void FactorMembershipProducts(ClientContext &context, unique_ptr<LogicalOperator
 	auto right = product.children[1]->GetColumnBindings();
 	auto pairs = membership->GetColumnBindings();
 	if (pairs.size() != 2 || static_cast<double>(product.children[0]->EstimateCardinality(context)) *
-	                             product.children[1]->EstimateCardinality(context) <= membership->EstimateCardinality(context)) {
+	                                 double(product.children[1]->EstimateCardinality(context)) <=
+	                             double(membership->EstimateCardinality(context))) {
 		return;
 	}
 	JoinCondition *from_left = nullptr, *from_right = nullptr;
 	vector<unique_ptr<Expression>> keys;
 	for (auto &cond : semi.conditions) {
-		if (!cond.IsComparison() || (cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
-		    cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+		if (!cond.IsComparison() ||
+		    (cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+		     cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
 		    cond.GetLHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
 		    cond.GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 			return;
@@ -505,7 +513,8 @@ void FactorMembershipProducts(ClientContext &context, unique_ptr<LogicalOperator
 		auto &probe = (reversed ? cond.GetRHS() : cond.GetLHS()).Cast<BoundColumnRefExpression>();
 		auto &key = (reversed ? cond.GetLHS() : cond.GetRHS()).Cast<BoundColumnRefExpression>();
 		if (probe.Depth() || key.Depth() || !key.GetReturnType().IsIntegral() ||
-		    probe.GetReturnType() != key.GetReturnType() || std::find(pairs.begin(), pairs.end(), key.Binding()) == pairs.end() ||
+		    probe.GetReturnType() != key.GetReturnType() ||
+		    std::find(pairs.begin(), pairs.end(), key.Binding()) == pairs.end() ||
 		    (!keys.empty() && keys[0]->Equals(key))) {
 			return;
 		}
@@ -526,7 +535,8 @@ void FactorMembershipProducts(ClientContext &context, unique_ptr<LogicalOperator
 	auto distinct = make_uniq<LogicalDistinct>(std::move(keys), DistinctType::DISTINCT);
 	distinct->children.push_back(std::move(membership));
 	auto link = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
-	link->conditions.emplace_back(from_right->GetRHS().Copy(), from_right->GetLHS().Copy(), from_right->GetComparisonType());
+	link->conditions.emplace_back(from_right->GetRHS().Copy(), from_right->GetLHS().Copy(),
+	                              from_right->GetComparisonType());
 	link->children.push_back(std::move(distinct));
 	link->children.push_back(std::move(product.children[1]));
 	auto result = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
@@ -540,24 +550,26 @@ void FactorMembershipProducts(ClientContext &context, unique_ptr<LogicalOperator
 		result->SetEstimatedCardinality(semi.estimated_cardinality);
 	}
 	result->ResolveOperatorTypes();
-	op = LogicalJoin::PromoteJoinSide(std::move(result), std::move(reversed ? semi.right_projection_map : semi.left_projection_map));
+	op = LogicalJoin::PromoteJoinSide(std::move(result),
+	                                  std::move(reversed ? semi.right_projection_map : semi.left_projection_map));
 }
 
 // Before decorrelation, a subquery can still refer to columns in its parent.
 // DuckDB's unused-column pass expects those dependencies to be explicit.
 static bool HasBoundSubquery(LogicalOperator &op) {
 	bool found = false;
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		found |= (*expr)->HasSubquery();
-	});
-	return found || std::any_of(op.children.begin(), op.children.end(), [](auto &child) { return HasBoundSubquery(*child); });
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](unique_ptr<Expression> *expr) { found |= (*expr)->HasSubquery(); });
+	return found ||
+	       std::any_of(op.children.begin(), op.children.end(), [](auto &child) { return HasBoundSubquery(*child); });
 }
 
 static void PruneUnusedGroupInputs(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	// Restrict the early pass to SELECT continuations with a materialized CTE.
 	auto *root = plan.get();
-	while (root->children.size() == 1 && (root->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	       root->type == LogicalOperatorType::LOGICAL_ORDER_BY || root->type == LogicalOperatorType::LOGICAL_LIMIT)) {
+	while (root->children.size() == 1 &&
+	       (root->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	        root->type == LogicalOperatorType::LOGICAL_ORDER_BY || root->type == LogicalOperatorType::LOGICAL_LIMIT)) {
 		root = root->children[0].get();
 	}
 	if (root->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
@@ -579,7 +591,8 @@ static void PruneUnusedGroupInputs(PlannerExtensionInput &input, unique_ptr<Logi
 static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	const bool filter_pushdown = !Optimizer::OptimizerDisabled(input.context, OptimizerType::FILTER_PUSHDOWN);
 	if (filter_pushdown &&
-	    (plan->type == LogicalOperatorType::LOGICAL_PROJECTION || plan->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+	    (plan->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	     plan->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
 	     plan->type == LogicalOperatorType::LOGICAL_ORDER_BY || plan->type == LogicalOperatorType::LOGICAL_LIMIT)) {
 		RestrictOuterMembershipInput(*plan);
 	}
@@ -591,8 +604,8 @@ static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOpe
 		}
 
 		// Regular bound-plan rewrites assume decorrelation has already run.
-		if (filter_pushdown &&
-		    IsReadOnlyGroupPlan(*plan, true) && !plan->HasSideEffects() && !plan->HasVolatileExpressions()) {
+		if (filter_pushdown && IsReadOnlyGroupPlan(*plan, true) && !plan->HasSideEffects() &&
+		    !plan->HasVolatileExpressions()) {
 			RestrictListMembershipInputs(input.context, *plan);
 		}
 		return;
@@ -604,7 +617,8 @@ static void RewriteBoundPlan(PlannerExtensionInput &input, unique_ptr<LogicalOpe
 	}
 	Value rewrite_keys;
 	if (!Optimizer::OptimizerDisabled(input.context, OptimizerType::JOIN_ORDER) &&
-	    input.context.TryGetCurrentSetting("bloom_alternative_key_hash_join", rewrite_keys) && rewrite_keys.GetValue<bool>()) {
+	    input.context.TryGetCurrentSetting("bloom_alternative_key_hash_join", rewrite_keys) &&
+	    rewrite_keys.GetValue<bool>()) {
 		RewriteAlternativeKeyJoins(input, plan);
 	}
 	OptimizeGroupedOrder(input.context, *plan);
@@ -622,7 +636,8 @@ void RewriteBloomBoundStatement(PlannerExtensionInput &input, BoundStatement &st
 		return;
 	}
 	Value enabled;
-	if (!Settings::Get<EnableOptimizerSetting>(input.context) || Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION) ||
+	if (!Settings::Get<EnableOptimizerSetting>(input.context) ||
+	    Optimizer::OptimizerDisabled(input.context, OptimizerType::EXTENSION) ||
 	    (input.context.TryGetCurrentSetting("enable_bloom", enabled) && !enabled.GetValue<bool>())) {
 		return;
 	}

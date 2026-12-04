@@ -80,7 +80,8 @@ const LogicalType *ScannerFilterSet::GetPushdownType(const LogicalGet &get, Colu
 bool ScannerFilterSet::CanPushdown(LogicalGet &get, const vector<ColumnBinding> &bindings) {
 	auto exposed = get.GetColumnBindings();
 	return !bindings.empty() && std::all_of(bindings.begin(), bindings.end(), [&](const ColumnBinding &binding) {
-		return GetPushdownType(get, binding) && (bindings.size() == 1 || std::find(exposed.begin(), exposed.end(), binding) != exposed.end());
+		return GetPushdownType(get, binding) &&
+		       (bindings.size() == 1 || std::find(exposed.begin(), exposed.end(), binding) != exposed.end());
 	});
 }
 
@@ -101,8 +102,8 @@ void ScannerFilterSet::Pushdown(unique_ptr<LogicalOperator> &plan) {
 		}
 		if (entry.bindings.size() == 1) {
 			auto binding = entry.bindings.front();
-			scan->table_filters.PushFilter(binding.column_index,
-			                              RPTTableFilter::MakeOptional(entry.filter, *GetPushdownType(*scan, binding)));
+			scan->table_filters.PushFilter(
+			    binding.column_index, RPTTableFilter::MakeOptional(entry.filter, *GetPushdownType(*scan, binding)));
 		} else {
 			vector<unique_ptr<Expression>> keys;
 			for (const auto &binding : entry.bindings) {

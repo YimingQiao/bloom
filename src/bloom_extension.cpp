@@ -309,10 +309,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(
 	    "bloom_in_memory_sample_size", "Maximum uniformly sampled rows per in-memory CDC", LogicalType::UBIGINT,
 	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_IN_MEMORY_SAMPLE_SIZE", 4096)), ValidateInMemorySampleSize);
-	config.AddExtensionOption(
-	    "bloom_filter_cost_rows_per_ms",
-	    "Schedule by (filter milliseconds + 2 * output rows / coefficient) * output rows; zero selects by output rows alone",
-	    LogicalType::DOUBLE, Value::DOUBLE(RPTSamplingConfig().filter_cost_rows_per_ms));
+	config.AddExtensionOption("bloom_filter_cost_rows_per_ms",
+	                          "Schedule by (filter milliseconds + 2 * output rows / coefficient) * output rows; zero "
+	                          "selects by output rows alone",
+	                          LogicalType::DOUBLE, Value::DOUBLE(RPTSamplingConfig().filter_cost_rows_per_ms));
 	config.AddExtensionOption("bloom_filter_profiling",
 	                          "Profile pending predicates and transfer filters on a common cached sample",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
@@ -323,13 +323,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "bloom_instant_snapshot",
 	    "Use the active transaction snapshot for native instant samples instead of direct base-storage reads",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_INSTANT_SNAPSHOT", false)));
-	config.AddExtensionOption("bloom_instant_access_points",
-	                          "Stratified access points used by native instant sampling", LogicalType::UBIGINT,
-	                          Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_ACCESS_POINTS", 256)),
-	                          ValidateInstantAccessPoints);
 	config.AddExtensionOption(
-	    "bloom_instant_rows_per_access", "Contiguous rows decoded at each native instant sampling access point", LogicalType::UBIGINT,
-	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_ROWS_PER_ACCESS", 32)), ValidateInstantRowsPerAccess);
+	    "bloom_instant_access_points", "Stratified access points used by native instant sampling", LogicalType::UBIGINT,
+	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_ACCESS_POINTS", 256)), ValidateInstantAccessPoints);
+	config.AddExtensionOption(
+	    "bloom_instant_rows_per_access", "Contiguous rows decoded at each native instant sampling access point",
+	    LogicalType::UBIGINT, Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_ROWS_PER_ACCESS", 32)),
+	    ValidateInstantRowsPerAccess);
 	config.AddExtensionOption(
 	    "bloom_instant_parquet_row_groups", "Stratified Parquet row groups sampled per table", LogicalType::UBIGINT,
 	    Value::UBIGINT(EnvUBigIntDefault("BLOOM_INSTANT_PARQUET_ROW_GROUPS", 8)), ValidateInstantParquetRowGroups);
@@ -344,7 +344,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("bloom_log_transfer_steps", "Log the transfer plan to stderr for debugging",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_LOG_TRANSFER_STEPS", false)));
 	config.AddExtensionOption("bloom_activate_small_tables",
-	                          "Initially activate connected base scans with at most 2048 rows and at most half the geometric mean base scan size",
+	                          "Initially activate connected base scans with at most 2048 rows and at most half the "
+	                          "geometric mean base scan size",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(RPTOptimizerConfig().activate_small_tables));
 	config.AddExtensionOption(
 	    "bloom_excitation_threshold", "Re-excite below this fraction of the preceding cardinality", LogicalType::DOUBLE,
@@ -353,20 +354,21 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "bloom_excitation_mode",
 	    "Repeated-transfer information criterion: 'table_size' or exact 'join_key_ndv' equality domains",
 	    LogicalType::VARCHAR, Value(EnvStringDefault("BLOOM_EXCITATION_MODE", "table_size")), ValidateExcitationMode);
-	config.AddExtensionOption("bloom_cte_lifting", "Eagerly materialize eligible CTEs so their results can send filters",
+	config.AddExtensionOption("bloom_cte_lifting",
+	                          "Eagerly materialize eligible CTEs so their results can send filters",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
-	config.AddExtensionOption("bloom_late_min_byte_ratio", "Threshold for selectivity-adjusted deferred bytes per retained byte in the width-based late materialization rule",
-	                          LogicalType::DOUBLE, Value::DOUBLE(2.0),
-	                          [](ClientContext &, SetScope, Value &v) {
+	config.AddExtensionOption("bloom_late_min_byte_ratio",
+	                          "Threshold for selectivity-adjusted deferred bytes per retained byte in the width-based "
+	                          "late materialization rule",
+	                          LogicalType::DOUBLE, Value::DOUBLE(2.0), [](ClientContext &, SetScope, Value &v) {
 		                          auto ratio = v.GetValue<double>();
 		                          if (!std::isfinite(ratio) || ratio < 0) {
-			                          throw InvalidInputException("bloom_late_min_byte_ratio must be finite and nonnegative");
+			                          throw InvalidInputException(
+			                              "bloom_late_min_byte_ratio must be finite and nonnegative");
 		                          }
 	                          });
-	config.AddExtensionOption(
-	    "bloom_late_materialize",
-	    "Defer eligible VARCHAR payloads during predicate transfer",
-	    LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_LATE_MATERIALIZE", true)));
+	config.AddExtensionOption("bloom_late_materialize", "Defer eligible VARCHAR payloads during predicate transfer",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(EnvFlagDefault("BLOOM_LATE_MATERIALIZE", true)));
 
 	TableFunction preload_samples("bloom_preload_samples", {}, RPTSamplePreloadFunction, RPTSamplePreloadBind,
 	                              RPTSamplePreloadInit);

@@ -230,7 +230,8 @@ static bool TraceRowLookup(LogicalComparisonJoin &join, ColumnBinding output, bo
 		return false;
 	}
 	const bool visible = slot.IsValid() && (source.projection_ids.empty() ||
-	    std::find(source.projection_ids.begin(), source.projection_ids.end(), slot) != source.projection_ids.end());
+	                                        std::find(source.projection_ids.begin(), source.projection_ids.end(),
+	                                                  slot) != source.projection_ids.end());
 	if (!visible) {
 		auto *parent = FindScanParent(*join.children[1], source);
 		if (!parent) {
@@ -238,7 +239,8 @@ static bool TraceRowLookup(LogicalComparisonJoin &join, ColumnBinding output, bo
 		}
 		if (parent->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 			auto &input_join = parent->Cast<LogicalComparisonJoin>();
-			auto &map = input_join.children[0].get() == &source ? input_join.left_projection_map : input_join.right_projection_map;
+			auto &map = input_join.children[0].get() == &source ? input_join.left_projection_map
+			                                                    : input_join.right_projection_map;
 			// The extra column is only for SSPT. Preserve the original join output.
 			if (map.empty()) {
 				auto count = source.GetColumnBindings().size();
@@ -374,7 +376,8 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 		Trace(*op.children[1], binding, through_union, targets, projections, mode);
 		return;
 	case LogicalOperatorType::LOGICAL_ANY_JOIN:
-		if (op.Cast<LogicalAnyJoin>().join_type == JoinType::LEFT || op.Cast<LogicalAnyJoin>().join_type == JoinType::RIGHT) {
+		if (op.Cast<LogicalAnyJoin>().join_type == JoinType::LEFT ||
+		    op.Cast<LogicalAnyJoin>().join_type == JoinType::RIGHT) {
 			auto preserved = op.Cast<LogicalAnyJoin>().join_type == JoinType::LEFT ? 0 : 1;
 			Trace(*op.children[preserved], binding, through_union, targets, projections, mode);
 			return;
@@ -390,7 +393,8 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 		return;
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 		if ((mode == TraceMode::ROW_LOOKUP_SOURCE || !IsSource(mode)) && projections &&
-		    TraceRowLookup(op.Cast<LogicalComparisonJoin>(), binding, through_union, !IsSource(mode), targets, *projections)) {
+		    TraceRowLookup(op.Cast<LogicalComparisonJoin>(), binding, through_union, !IsSource(mode), targets,
+		                   *projections)) {
 			return;
 		}
 		if (op.Cast<LogicalComparisonJoin>().join_type == JoinType::SEMI ||
@@ -444,7 +448,8 @@ static void Trace(LogicalOperator &op, ColumnBinding binding, bool through_union
 					auto rhs = cond.GetRHS().Cast<BoundColumnRefExpression>().Binding();
 					if (binding == lhs || binding == rhs) {
 						auto side = binding == lhs ? 1 : 0;
-						Trace(*op.children[side], side ? rhs : lhs, through_union, targets, projections, TraceMode::CTE_RECEIVER);
+						Trace(*op.children[side], side ? rhs : lhs, through_union, targets, projections,
+						      TraceMode::CTE_RECEIVER);
 					}
 				}
 			}
@@ -514,7 +519,8 @@ vector<FilterTarget> FindCTEFilterTargets(LogicalOperator &root, ColumnBinding o
 vector<FilterTarget> FindDomainSources(LogicalOperator &root, ColumnBinding output, bool include_row_lookup) {
 	vector<FilterTarget> result;
 	vector<const Expression *> projections;
-	Trace(root, output, false, result, &projections, include_row_lookup ? TraceMode::ROW_LOOKUP_SOURCE : TraceMode::SOURCE);
+	Trace(root, output, false, result, &projections,
+	      include_row_lookup ? TraceMode::ROW_LOOKUP_SOURCE : TraceMode::SOURCE);
 	return result;
 }
 
