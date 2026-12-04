@@ -111,13 +111,14 @@ unique_ptr<LogicalOperator> MakeRuntimeMemoryGet(TableIndex index, const vector<
 	for (idx_t i = 0; i < types.size(); ++i) {
 		names.emplace_back("col" + to_string(i));
 	}
+	const auto row_count = rows->Count();
 	auto bind = make_uniq<RuntimeMemoryData>(std::move(rows), std::move(positions));
 	auto get = make_uniq<LogicalGet>(index, BoundTableFunction(scan), std::move(bind), types, std::move(names));
 	for (idx_t i = 0; i < types.size(); ++i) {
 		get->AddColumnId(i);
 	}
 	get->dynamic_filters = std::move(filters);
-	get->SetEstimatedCardinality(rows->Count());
+	get->SetEstimatedCardinality(row_count);
 	get->ResolveOperatorTypes();
 	return std::move(get);
 }
