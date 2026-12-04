@@ -449,19 +449,21 @@ shared_ptr<RPTFilter> TransferExecutor::FinalizeRowIDBitmap(LogicalOperator &op)
 	vector<int64_t> local_min_rids(task_count, std::numeric_limits<int64_t>::max());
 	vector<int64_t> local_max_rids(task_count, std::numeric_limits<int64_t>::min());
 
-	ScanCollection(context_, *collection, task_count, [&](idx_t task_id, DataChunk &chunk) {
-		auto &rid_vec = chunk.data[0];
-		rid_vec.Flatten();
-		auto rid_data = FlatVector::GetData<int64_t>(rid_vec);
-		auto low = local_min_rids[task_id];
-		auto high = local_max_rids[task_id];
-		for (idx_t row_idx = 0; row_idx < chunk.size(); row_idx++) {
-			low = MinValue(low, rid_data[row_idx]);
-			high = MaxValue(high, rid_data[row_idx]);
-		}
-		local_min_rids[task_id] = low;
-		local_max_rids[task_id] = high;
-	}, {rowid_chunk_col});
+	ScanCollection(context_, *collection, task_count,
+	               [&](idx_t task_id, DataChunk &chunk) {
+		               auto &rid_vec = chunk.data[0];
+		               rid_vec.Flatten();
+		               auto rid_data = FlatVector::GetData<int64_t>(rid_vec);
+		               auto low = local_min_rids[task_id];
+		               auto high = local_max_rids[task_id];
+		               for (idx_t row_idx = 0; row_idx < chunk.size(); row_idx++) {
+			               low = MinValue(low, rid_data[row_idx]);
+			               high = MaxValue(high, rid_data[row_idx]);
+		               }
+		               local_min_rids[task_id] = low;
+		               local_max_rids[task_id] = high;
+	               },
+	               {rowid_chunk_col});
 
 	int64_t min_rid = std::numeric_limits<int64_t>::max();
 	int64_t max_rid = std::numeric_limits<int64_t>::min();

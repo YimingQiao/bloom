@@ -29,7 +29,7 @@ SELECT current_setting('bloom_sample_size'),
        current_setting('bloom_sample_memory_cache'),
        current_setting('bloom_late_materialize');
 ----
-10000	true	false
+10000	true	true
 
 statement ok
 CREATE TABLE rpt_build(id INTEGER, payload VARCHAR);

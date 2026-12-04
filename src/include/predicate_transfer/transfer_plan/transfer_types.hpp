@@ -58,7 +58,8 @@ public:
 	}
 
 	bool operator==(const EdgeInfo &e) const {
-		return disjunctive == e.disjunctive && return_types == e.return_types && left_bindings == e.left_bindings && right_bindings == e.right_bindings;
+		return disjunctive == e.disjunctive && return_types == e.return_types && left_bindings == e.left_bindings &&
+		       right_bindings == e.right_bindings;
 	}
 
 	EdgeInfo Flip() const {

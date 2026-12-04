@@ -466,8 +466,8 @@ void TableSampleManager::LogInstantSample(const Entry &sample, const InstantSamp
 	if (result.source != InstantSampleSource::PARQUET) {
 		std::cerr << " consistency=" << (config_.instant_snapshot ? "snapshot" : "storage_direct");
 	}
-	std::cerr << " decoded_rows=" << result.decoded_rows
-	          << " tasks=" << result.task_count << " scheduler_setup=" << result.scheduler_setup_ms << "ms"
+	std::cerr << " decoded_rows=" << result.decoded_rows << " tasks=" << result.task_count
+	          << " scheduler_setup=" << result.scheduler_setup_ms << "ms"
 	          << " schedule=" << result.schedule_ms << "ms wait=" << result.wait_ms << "ms"
 	          << " locate=" << result.locate_ms << "ms decode=" << result.decode_ms << "ms filter=" << result.filter_ms
 	          << "ms append=" << result.append_ms << "ms combine=" << result.combine_ms
@@ -532,10 +532,10 @@ void TableSampleManager::BuildInstantSample(Entry &sample, const LogicalOperator
 		idx_t predicate_count = 0;
 		auto local_predicate = BuildLocalPredicate(sample, op, column_types, predicate_count, log);
 		std::mt19937_64 random(table_seed);
-		auto result = BuildInstantNativeSample(
-		    context_, table->GetStorage(), column_ids, column_types, config_.instant_access_points,
-		    config_.instant_rows_per_access, log, config_.instant_snapshot,
-		    config_.filter_profiling ? nullptr : local_predicate.get(), random);
+		auto result = BuildInstantNativeSample(context_, table->GetStorage(), column_ids, column_types,
+		                                       config_.instant_access_points, config_.instant_rows_per_access, log,
+		                                       config_.instant_snapshot,
+		                                       config_.filter_profiling ? nullptr : local_predicate.get(), random);
 		AdoptInstantSample(sample, std::move(result), predicate_count, table_seed);
 		return;
 	}

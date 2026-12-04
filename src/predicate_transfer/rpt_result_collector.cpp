@@ -171,8 +171,8 @@ unique_ptr<PhysicalOperator> GetRPTResultCollector(ClientContext &context, Prepa
 	// Collections retain BufferAllocator accounting and merge in batch order.
 	auto preserve_order = PhysicalPlanGenerator::PreserveInsertionOrder(context, root);
 	auto batch_ordered = preserve_order && PhysicalPlanGenerator::UseBatchIndex(context, root);
-	return make_uniq<RPTResultCollector>(*data.physical_plan, data, !preserve_order || batch_ordered,
-	                                     batch_ordered, reserve_collection);
+	return make_uniq<RPTResultCollector>(*data.physical_plan, data, !preserve_order || batch_ordered, batch_ordered,
+	                                     reserve_collection);
 }
 
 } // namespace duckdb

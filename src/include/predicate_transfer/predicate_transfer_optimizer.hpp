@@ -29,7 +29,8 @@ public:
 private:
 	string cached_debug_info;
 	string FormatDebugInfo() const;
-	unique_ptr<LogicalOperator> OptimizeScope(unique_ptr<LogicalOperator> plan, const std::function<void(const char *)> &log_skip);
+	unique_ptr<LogicalOperator> OptimizeScope(unique_ptr<LogicalOperator> plan,
+	                                          const std::function<void(const char *)> &log_skip);
 	void PushLocalCTEPredicates(LogicalOperator &op, CTEPredicates &forwarded);
 
 	//! Rewrite the final query plan using materialized tables, row-id filters, and direct filters.

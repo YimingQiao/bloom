@@ -306,8 +306,9 @@ static GroupOrderSource FindGroupedOrderSource(ClientContext &context, LogicalOp
 		}
 		auto *sort = OrderColumn(*agg.groups[key.column_index.GetIndex()]);
 		auto *joins = op.children[0].get();
-		while (joins->type == LogicalOperatorType::LOGICAL_FILTER)
+		while (joins->type == LogicalOperatorType::LOGICAL_FILTER) {
 			joins = joins->children[0].get();
+		}
 		if (!sort || joins->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 			return {};
 		}
@@ -359,8 +360,9 @@ static Value ReadCutoff(ClientContext &context, DataTable &storage, const vector
 			    std::any_of(filters.begin(), filters.end(), [&](const auto &condition) {
 				    auto actual = chunk.GetValue(condition.first, i);
 				    return actual.IsNull() || actual != condition.second;
-			    }))
+			    })) {
 				continue;
+			}
 			if (best.size() < limit_count) {
 				best.push_back(value);
 				if (best.size() == limit_count) {
@@ -485,7 +487,7 @@ static void AddWitnessBound(ClientContext &context, unique_ptr<LogicalOperator> 
 		return;
 	}
 	auto pred = BoundComparisonExpression::Create(cmp, order.expression->Copy(),
-	                                             make_uniq<BoundConstantExpression>(std::move(cutoff)));
+	                                              make_uniq<BoundConstantExpression>(std::move(cutoff)));
 	auto filter = make_uniq<LogicalFilter>(std::move(pred));
 	filter->children.push_back(std::move(input));
 	input = std::move(filter);
@@ -620,7 +622,7 @@ static void RemoveRedundantRankOrder(LogicalOrder &op, const OrderCTEs &ctes) {
 		auto *key = OrderColumn(*second.expression);
 		if (first.type == OrderType::ASCENDING && rank && key &&
 		    SameRankOrder(*op.children[0], rank->Binding(), key->Binding(), second, ctes)) {
-			orders.erase(orders.begin() + (i - 2));
+			orders.erase(orders.begin() + static_cast<ptrdiff_t>(i - 2));
 		}
 	}
 }
@@ -648,7 +650,8 @@ static void GatherOrderRules(LogicalOperator &op, OrderCTEs &ctes, CTEUses &uses
 
 // A nonempty rank partition contains rank 1. Following only row-preserving
 // operators ensures at least one row remains after this predicate.
-static bool RetainsFirstRank(ClientContext &context, const OrderCTEs &ctes, LogicalOperator &input, Expression &predicate) {
+static bool RetainsFirstRank(ClientContext &context, const OrderCTEs &ctes, LogicalOperator &input,
+                             Expression &predicate) {
 	if (predicate.GetExpressionType() != ExpressionType::COMPARE_LESSTHANOREQUALTO) {
 		return false;
 	}
@@ -656,9 +659,9 @@ static bool RetainsFirstRank(ClientContext &context, const OrderCTEs &ctes, Logi
 	auto *key = OrderColumn(BoundComparisonExpression::Left(cmp));
 	auto &rhs = BoundComparisonExpression::Right(cmp);
 	Value limit;
-	if (!key || rhs.GetReturnType() != LogicalType::BIGINT || !IsLiteral(rhs) ||
-	    !rhs.IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(context, rhs, limit) ||
-	    limit.IsNull() || limit.GetValue<int64_t>() < 1) {
+	if (!key || rhs.GetReturnType() != LogicalType::BIGINT || !IsLiteral(rhs) || !rhs.IsFoldable() ||
+	    !ExpressionExecutor::TryEvaluateScalar(context, rhs, limit) || limit.IsNull() ||
+	    limit.GetValue<int64_t>() < 1) {
 		return false;
 	}
 	auto ranked = TraceRank(input, {key->Binding()}, ctes, nullptr, true);
@@ -684,8 +687,8 @@ static void RestrictListInput(ClientContext &context, const OrderCTEs &ctes, Log
 		}
 		dep = dep->children[0].get();
 	}
-	if (dep->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || dep->Cast<LogicalDependentJoin>().join_type != JoinType::MARK ||
-	    !dep->Cast<LogicalDependentJoin>().any_join ||
+	if (dep->type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+	    dep->Cast<LogicalDependentJoin>().join_type != JoinType::MARK || !dep->Cast<LogicalDependentJoin>().any_join ||
 	    dep->children[0]->type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
 		return;
 	}
@@ -714,13 +717,14 @@ static void RestrictListInput(ClientContext &context, const OrderCTEs &ctes, Log
 		auto &lhs = BoundComparisonExpression::Left(cmp);
 		auto &rhs_key = BoundComparisonExpression::Right(cmp);
 		if (lhs.GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-		    lhs.Cast<BoundColumnRefExpression>().Depth() ||
-		    !rhs_key.IsFoldable() || rhs_key.IsVolatile() || rhs_key.CanThrow()) {
+		    lhs.Cast<BoundColumnRefExpression>().Depth() || !rhs_key.IsFoldable() || rhs_key.IsVolatile() ||
+		    rhs_key.CanThrow()) {
 			continue;
 		}
 		for (auto &input : dep->children[0]->children) {
 			auto bindings = input->GetColumnBindings();
-			if (std::find(bindings.begin(), bindings.end(), lhs.Cast<BoundColumnRefExpression>().Binding()) != bindings.end()) {
+			if (std::find(bindings.begin(), bindings.end(), lhs.Cast<BoundColumnRefExpression>().Binding()) !=
+			    bindings.end()) {
 				if (list.CanThrow()) {
 					bool independent = !mark.correlated_columns.empty();
 					for (auto &col : mark.correlated_columns) {
@@ -751,7 +755,6 @@ void RestrictListMembershipInputs(ClientContext &context, LogicalOperator &plan)
 	}
 }
 
-
 // For a fixed row on one side of a cross product, the other side's
 // lexicographic ordering is unchanged. Its first limit+offset candidates
 // therefore suffice, even when the outer sort keys from both inputs alternate.
@@ -777,9 +780,9 @@ void BoundOrderedProducts(ClientContext &context, LogicalOperator &op) {
 	optional_idx preserved;
 	if (product->type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
 		auto &join = product->Cast<LogicalAnyJoin>();
-		if ((join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) ||
-		    !join.condition || join.condition->IsVolatile() || join.condition->CanThrow() ||
-		    join.condition->HasSubquery() || join.HasProjectionMap()) {
+		if ((join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) || !join.condition ||
+		    join.condition->IsVolatile() || join.condition->CanThrow() || join.condition->HasSubquery() ||
+		    join.HasProjectionMap()) {
 			return;
 		}
 		preserved = join.join_type == JoinType::LEFT ? 0 : 1;
@@ -818,7 +821,8 @@ void BoundOrderedProducts(ClientContext &context, LogicalOperator &op) {
 			return;
 		}
 		auto &order = top.orders[i];
-		orders[on_left ? 0 : 1].emplace_back(order.type, order.null_order,
+		orders[on_left ? 0 : 1].emplace_back(
+		    order.type, order.null_order,
 		    make_uniq<BoundColumnRefExpression>(order.expression->GetReturnType(), keys[i]));
 	}
 	if (preserved.IsValid() && !orders[1 - preserved.GetIndex()].empty()) {

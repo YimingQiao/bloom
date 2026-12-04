@@ -27,8 +27,8 @@ namespace instant_sampler_internal {
 class SampleDictFSSTScanState : public dict_fsst::CompressedStringScanState {
 public:
 	explicit SampleDictFSSTScanState(ColumnSegment &segment)
-	    : CompressedStringScanState(segment, BufferManager::GetBufferManager(segment.GetDatabase()).Pin(
-	                                             segment.GetBlockHandle())),
+	    : CompressedStringScanState(
+	          segment, BufferManager::GetBufferManager(segment.GetDatabase()).Pin(segment.GetBlockHandle())),
 	      decoded_strings(segment.GetType(), nullptr) {
 		Initialize(false);
 		if (mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
@@ -122,9 +122,8 @@ static void ScanBaseLeafRange(ColumnData &column, ColumnScanState &scan_state, i
 		auto scan_count = MinValue<idx_t>(count - scanned, segment->GetRowStart() + segment->GetCount() - position);
 		auto &node = segment->GetNode();
 		if (node.GetCompressionFunction().type == CompressionType::COMPRESSION_DICT_FSST) {
-			scan_state.scan_state->Cast<SampleDictFSSTScanState>().ScanSample(result, scanned,
-			                                                               scan_state.GetPositionInSegment(),
-			                                                               scan_count);
+			scan_state.scan_state->Cast<SampleDictFSSTScanState>().ScanSample(
+			    result, scanned, scan_state.GetPositionInSegment(), scan_count);
 		} else {
 			node.Scan(scan_state, scan_count, result, scanned, ScanVectorType::SCAN_FLAT_VECTOR);
 		}
@@ -336,9 +335,9 @@ static void ExecuteStorageSampleTask(idx_t task_id, StorageSampleJob &job, uniqu
 		if (candidate_count > STANDARD_VECTOR_SIZE - chunk.size()) {
 			flush();
 		}
-		task_sampled_rows += ReadSampleVector(job.context, job.collection, job.row_group_tree, job.transaction,
-		                                      job.column_ids, scan_state, scan_chunk, chunk, sample_vector,
-		                                      job.snapshot_safe, timing);
+		task_sampled_rows +=
+		    ReadSampleVector(job.context, job.collection, job.row_group_tree, job.transaction, job.column_ids,
+		                     scan_state, scan_chunk, chunk, sample_vector, job.snapshot_safe, timing);
 		if (chunk.size() == STANDARD_VECTOR_SIZE) {
 			flush();
 		}

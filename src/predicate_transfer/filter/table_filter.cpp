@@ -91,7 +91,8 @@ static idx_t RPTFilterSelect(DataChunk &args, ExpressionState &state, optional_p
 		local_state.stats->Update(0, 0);
 		return SetAllTrueSelection(args.size(), sel, true_sel, false_sel);
 	}
-	auto &local = GetFilterResultSelection(args.size(), sel, sel && false_sel ? nullptr : true_sel, local_state.scratch);
+	auto &local =
+	    GetFilterResultSelection(args.size(), sel, sel && false_sel ? nullptr : true_sel, local_state.scratch);
 	size_t matches = 0;
 	data.filter->Lookup(args, data.key_columns, local, matches);
 	if (local_state.stats) {
@@ -147,8 +148,8 @@ static unique_ptr<FunctionData> RPTFilterDeserialize(Deserializer &, BoundScalar
 }
 
 static ScalarFunction RPTFilterScalarFunction(const vector<LogicalType> &types, bool variadic = false) {
-	ScalarFunction function("__internal_bloom_rpt_filter", types, LogicalType::BOOLEAN, RPTFilterExecute,
-	                        RPTFilterBind, nullptr, nullptr, variadic ? LogicalType::ANY : LogicalType::INVALID);
+	ScalarFunction function("__internal_bloom_rpt_filter", types, LogicalType::BOOLEAN, RPTFilterExecute, RPTFilterBind,
+	                        nullptr, nullptr, variadic ? LogicalType::ANY : LogicalType::INVALID);
 	function.GetSignature().GetParameter(0).SetName("col");
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetInitStateCallback(InitRPTFilterSelect);

@@ -362,7 +362,7 @@ static void PullUpTransferEmpties(unique_ptr<LogicalOperator> &op, unordered_set
 		auto &agg = op->Cast<LogicalAggregate>();
 		// An empty grouping set (including scalar COUNT) produces a row.
 		if (agg.groups.empty() || std::any_of(agg.grouping_sets.begin(), agg.grouping_sets.end(),
-		                                     [](const GroupingSet &set) { return set.empty(); })) {
+		                                      [](const GroupingSet &set) { return set.empty(); })) {
 			return;
 		}
 		break;
@@ -391,7 +391,8 @@ static void PullUpTransferEmpties(unique_ptr<LogicalOperator> &op, unordered_set
 }
 
 static const BoundColumnRefExpression *LookupColumn(const Expression &expr) {
-	return expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF ? &expr.Cast<BoundColumnRefExpression>() : nullptr;
+	return expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF ? &expr.Cast<BoundColumnRefExpression>()
+	                                                                    : nullptr;
 }
 
 static bool ContainsColumn(const vector<ColumnBinding> &columns, ColumnBinding key) {
@@ -500,7 +501,7 @@ static void FactorProductLookups(unique_ptr<LogicalOperator> &op) {
 	}
 	auto &cond = single.conditions[0];
 	if (!cond.IsComparison() || (cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
-	                            cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
+	                             cond.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM)) {
 		return;
 	}
 	auto *probe = LookupColumn(cond.GetLHS());
@@ -647,8 +648,9 @@ void PredicateTransferOptimizer::PushLocalCTEPredicates(LogicalOperator &op, CTE
 	}
 }
 
-unique_ptr<LogicalOperator> PredicateTransferOptimizer::OptimizeScope(unique_ptr<LogicalOperator> plan,
-                                                                     const std::function<void(const char *)> &log_skip) {
+unique_ptr<LogicalOperator>
+PredicateTransferOptimizer::OptimizeScope(unique_ptr<LogicalOperator> plan,
+                                          const std::function<void(const char *)> &log_skip) {
 	MaterializedCTELifter lifter(optimizer, optimizer.context, config);
 	if (config.enable_materialized_cte_lifting) {
 		// Lift optimizer-time-safe LOGICAL_MATERIALIZED_CTE nodes before
@@ -723,8 +725,8 @@ string PredicateTransferOptimizer::FormatDebugInfo() const {
 // Strips the rowid column and produces columns matching `wanted_bindings`.
 //===--------------------------------------------------------------------===//
 unique_ptr<LogicalOperator> MakeRuntimeMemoryGet(TableIndex index, const vector<LogicalType> &types,
-                                                vector<idx_t> positions, shared_ptr<ColumnDataCollection> rows,
-                                                shared_ptr<DynamicTableFilterSet> filters);
+                                                 vector<idx_t> positions, shared_ptr<ColumnDataCollection> rows,
+                                                 shared_ptr<DynamicTableFilterSet> filters);
 
 static unique_ptr<LogicalOperator> BuildMemoryScan(ExcitationGraphManager &manager, TableScanner &scanner,
                                                    bool owns_materialized_data,
@@ -886,8 +888,8 @@ static void InjectDefaultScanFilters(ExcitationGraphManager &manager, unique_ptr
 				keys.push_back(make_uniq<BoundColumnRefExpression>(op->types[it - output_bindings.begin()], binding));
 			}
 			if (keys.size() == df.bindings.size()) {
-				expressions.push_back(RPTTableFilter::MakeComposite(manager.RetainFilterForExecution(df.filter),
-				                                                    std::move(keys)));
+				expressions.push_back(
+				    RPTTableFilter::MakeComposite(manager.RetainFilterForExecution(df.filter), std::move(keys)));
 			}
 			continue;
 		}
@@ -1005,8 +1007,9 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 			auto new_table_index = optimizer.binder.GenerateTableIndex();
 			auto input_table_index = optimizer.binder.GenerateTableIndex();
 			const auto materialized_rows = result.scanner->Count();
-			if (auto scan = BuildMemoryScan(excitation_mgr, *result.scanner, result.owns_materialized_data,
-			                                old_bindings, op->types, new_table_index, input_table_index, get, targets)) {
+			if (auto scan =
+			        BuildMemoryScan(excitation_mgr, *result.scanner, result.owns_materialized_data, old_bindings,
+			                        op->types, new_table_index, input_table_index, get, targets)) {
 				auto new_bindings = scan->GetColumnBindings();
 				D_ASSERT(old_bindings.size() == new_bindings.size());
 				for (idx_t i = 0; i < old_bindings.size(); i++) {

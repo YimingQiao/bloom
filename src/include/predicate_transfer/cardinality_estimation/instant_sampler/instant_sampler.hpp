@@ -99,9 +99,9 @@ InstantSampleResult BuildInstantParquetSample(ClientContext &context, LogicalGet
 
 //! Read stratified ranges from native DuckDB storage.
 InstantSampleResult BuildInstantNativeSample(ClientContext &context, DataTable &table,
-                                                const vector<StorageIndex> &column_ids,
-                                                const vector<LogicalType> &column_types, idx_t target_access_points,
-                                                idx_t rows_per_access, bool collect_timing, bool snapshot_safe,
-                                                const Expression *local_predicate, std::mt19937_64 &random);
+                                             const vector<StorageIndex> &column_ids,
+                                             const vector<LogicalType> &column_types, idx_t target_access_points,
+                                             idx_t rows_per_access, bool collect_timing, bool snapshot_safe,
+                                             const Expression *local_predicate, std::mt19937_64 &random);
 
 } // namespace duckdb

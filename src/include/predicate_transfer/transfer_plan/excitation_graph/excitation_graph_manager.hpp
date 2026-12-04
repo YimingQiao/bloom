@@ -29,10 +29,10 @@ struct ScanTransferFilter {
 struct TableTransferResult {
 	enum class Kind { Empty, MemoryScan, DefaultScan };
 	Kind kind;
-	TableScanner *scanner;                          // MemoryScan only
-	shared_ptr<RPTFilter> row_id_filter;            // DefaultScan (nullable)
+	TableScanner *scanner;                            // MemoryScan only
+	shared_ptr<RPTFilter> row_id_filter;              // DefaultScan (nullable)
 	const vector<ScanTransferFilter> *direct_filters; // DefaultScan (nullable)
-	bool owns_materialized_data = false;            // MemoryScan only
+	bool owns_materialized_data = false;              // MemoryScan only
 };
 
 //! Lineage flooding for predicate transfer. Two phases:

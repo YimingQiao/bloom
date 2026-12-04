@@ -73,14 +73,15 @@ static ColumnBinding ExposeScanRowId(LogicalOperator &op, LogicalGet &get) {
 	}
 	auto &child = *op.children[0];
 	auto &map = op.type == LogicalOperatorType::LOGICAL_FILTER ? op.Cast<LogicalFilter>().projection_map
-	                                                          : op.Cast<LogicalComparisonJoin>().left_projection_map;
+	                                                           : op.Cast<LogicalComparisonJoin>().left_projection_map;
 	const auto old_bindings = child.GetColumnBindings();
 	auto row_id = ExposeScanRowId(child, get);
 	if (!map.empty()) {
 		const auto bindings = child.GetColumnBindings();
 		// A MARK column moves when its left input gains an output.
 		for (auto &index : map) {
-			index = ProjectionIndex(std::find(bindings.begin(), bindings.end(), old_bindings[index]) - bindings.begin());
+			index =
+			    ProjectionIndex(std::find(bindings.begin(), bindings.end(), old_bindings[index]) - bindings.begin());
 		}
 		const auto pos = ProjectionIndex(std::find(bindings.begin(), bindings.end(), row_id) - bindings.begin());
 		if (std::find(map.begin(), map.end(), pos) == map.end()) {
@@ -463,8 +464,8 @@ static void KeepFilterColumns(LogicalOperator &plan, LogicalGet &get, const Scan
 	}
 	for (auto *op = &plan; op != &get; op = op->children[0].get()) {
 		LogicalOperatorVisitor::EnumerateExpressions(*op, [&](unique_ptr<Expression> *expr) {
-			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(**expr,
-			    [&](const BoundColumnRefExpression &ref) { required.insert(ref.Binding()); });
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    **expr, [&](const BoundColumnRefExpression &ref) { required.insert(ref.Binding()); });
 		});
 	}
 }
@@ -485,7 +486,7 @@ static bool ShouldDeferPayload(ClientContext &context, LogicalOperator &plan, Lo
 		if (type.IsNested()) {
 			return false;
 		}
-		double bytes = GetTypeIdSize(type.InternalType());
+		double bytes = double(GetTypeIdSize(type.InternalType()));
 		// Keep every non-string output on the first scan, including fixed-width
 		// payloads from scans that also project a deferred string.
 		if (type.id() != LogicalTypeId::VARCHAR) {
@@ -506,7 +507,7 @@ static bool ShouldDeferPayload(ClientContext &context, LogicalOperator &plan, Lo
 					if (length.IsValid()) {
 						// The slot already holds short inlined strings. Use average
 						// logical length as a conservative payload-width estimate.
-						bytes = MaxValue<double>(bytes, double(length.GetIndex()) / rows);
+						bytes = MaxValue<double>(bytes, double(length.GetIndex()) / double(rows));
 					}
 				}
 			}
@@ -516,17 +517,17 @@ static bool ShouldDeferPayload(ClientContext &context, LogicalOperator &plan, Lo
 	auto threshold = setting.GetValue<double>();
 	auto base_rows = table && table->IsDuckTable() ? table->GetStorage().GetTotalRows() : 0;
 	auto selectivity = estimated_rows.IsValid() && base_rows
-	                       ? MinValue(1.0, double(estimated_rows.GetIndex()) / base_rows)
+	                       ? MinValue(1.0, double(estimated_rows.GetIndex()) / double(base_rows))
 	                       : 1.0;
 	bool small_result = estimated_rows.IsValid() && estimated_rows.GetIndex() <= 8192 && selectivity <= 0.005;
 	bool wide_payload = deferred >= 8 * kept;
 	bool use_late = deferred > 0 && (wide_payload || small_result || deferred * (1.0 - selectivity) > kept * threshold);
 	if (log && table) {
-		double deferred_bytes = estimated_rows.IsValid() ? estimated_rows.GetIndex() * deferred : 0;
+		double deferred_bytes = estimated_rows.IsValid() ? double(estimated_rows.GetIndex()) * deferred : 0;
 		std::cerr << "  [LateBytes] table=" << table->name << " deferred=" << deferred << " retained=" << kept
 		          << " expected_rows=" << (estimated_rows.IsValid() ? double(estimated_rows.GetIndex()) : -1)
-		          << " deferred_bytes=" << deferred_bytes
-		          << " sel=" << selectivity << " base_rows=" << base_rows << " threshold=" << threshold << " eligible=" << use_late << '\n';
+		          << " deferred_bytes=" << deferred_bytes << " sel=" << selectivity << " base_rows=" << base_rows
+		          << " threshold=" << threshold << " eligible=" << use_late << '\n';
 	}
 	return use_late;
 }
@@ -583,7 +584,8 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 	// LogicalGet. Other shapes (UNION, WINDOW, CROSS_PRODUCT, grouped AGG,
 	// CHUNK_GET, multi-GET joins, …) skip this step entirely.
 	auto leaf = enable_late_materialization_ && !required_bindings_.empty()
-	                ? ScannerFilterSet::GetPushdownScan(*plan_copy) : nullptr;
+	                ? ScannerFilterSet::GetPushdownScan(*plan_copy)
+	                : nullptr;
 	if (leaf && leaf->GetTable() && leaf->GetTable()->IsDuckTable() &&
 	    leaf->virtual_columns.count(COLUMN_IDENTIFIER_ROW_ID)) {
 		KeepFilterColumns(*plan_copy, *leaf, filters, required_bindings_);
@@ -628,8 +630,8 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 			rowid_chunk_col_ = FindChunkCol(row_id);
 			D_ASSERT(rowid_chunk_col_ != DConstants::INVALID_INDEX);
 			if (LogEnabled()) {
-				fprintf(stderr, "  [LateMat] %s: rowid at materialized output %lu\n",
-				        get.GetTable()->name.c_str(), rowid_chunk_col_);
+				fprintf(stderr, "  [LateMat] %s: rowid at materialized output %lu\n", get.GetTable()->name.c_str(),
+				        rowid_chunk_col_);
 			}
 		}
 		if (is_pruned_) {

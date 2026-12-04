@@ -236,8 +236,8 @@ bool DuckDBPrefixRangeFilterAdapter::SameSingleton(const DuckDBPrefixRangeFilter
 	}
 	// Equal bounds alone do not prove that the key was inserted.
 	vector<Value> left, right;
-	return filter_->TryGetExactValues(left, 1) && other.filter_->TryGetExactValues(right, 1) &&
-	       left.size() == 1 && right.size() == 1 && left.front() == right.front();
+	return filter_->TryGetExactValues(left, 1) && other.filter_->TryGetExactValues(right, 1) && left.size() == 1 &&
+	       right.size() == 1 && left.front() == right.front();
 }
 
 size_t DuckDBPrefixRangeFilterAdapter::Hash() const {

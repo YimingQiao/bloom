@@ -15,7 +15,8 @@ inline bool IsColumnEquality(const JoinCondition &condition, bool allow_null_saf
 		return false;
 	}
 	auto type = condition.GetComparisonType();
-	return (type == ExpressionType::COMPARE_EQUAL || (allow_null_safe && type == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) &&
+	return (type == ExpressionType::COMPARE_EQUAL ||
+	        (allow_null_safe && type == ExpressionType::COMPARE_NOT_DISTINCT_FROM)) &&
 	       condition.GetLHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
 	       condition.GetRHS().GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
 }

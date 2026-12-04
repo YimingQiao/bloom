@@ -88,7 +88,6 @@ private:
 
 	static bool HasTransferCondition(const LogicalOperator &op);
 
-
 	struct HashFunc {
 		size_t operator()(const ColumnBinding &key) const {
 			return std::hash<uint64_t> {}(key.table_index.index) ^ (std::hash<uint64_t> {}(key.column_index) << 1U);

@@ -298,13 +298,15 @@ static bool IsSingleScanKey(const vector<predicate_transfer_graph::FilterTarget>
 		return false;
 	}
 	const auto scan = targets.front().input.type;
-	return (scan == LogicalOperatorType::LOGICAL_GET || (allow_materialized && scan == LogicalOperatorType::LOGICAL_CHUNK_GET)) &&
+	return (scan == LogicalOperatorType::LOGICAL_GET ||
+	        (allow_materialized && scan == LogicalOperatorType::LOGICAL_CHUNK_GET)) &&
 	       IsHashEndpoint(targets.front(), type);
 }
 
 // A traced column belongs to the registered vertex only if peeling its scan
 // filters reaches the same input. A matching table index alone is insufficient.
-static LogicalOperator *FindFilterVertex(TableOperatorManager &tables, const predicate_transfer_graph::FilterTarget &target) {
+static LogicalOperator *FindFilterVertex(TableOperatorManager &tables,
+                                         const predicate_transfer_graph::FilterTarget &target) {
 	auto *vertex = tables.GetTableOperator(target.binding.table_index.index);
 	auto *leaf = vertex;
 	while (leaf && leaf->type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -380,8 +382,7 @@ void BaseGraphManager::AddDisjunctiveEdges(LogicalOperator &op) {
 			}
 			auto *src = FindFilterVertex(table_operator_manager, donors.front());
 			auto *dst = FindFilterVertex(table_operator_manager, targets.front());
-			if (!src || !dst || src == dst ||
-			    (sender && (sender != src || receiver != dst))) {
+			if (!src || !dst || src == dst || (sender && (sender != src || receiver != dst))) {
 				break;
 			}
 			sender = src;
@@ -597,7 +598,8 @@ void BaseGraphManager::AddCTEReceiverEdges(LogicalComparisonJoin &join) {
 					       edge.right_bindings.front() == ref.binding;
 				});
 				if (!present) {
-					AddEdgePair(*source, {donors[0].binding}, *receiver, {ref.binding}, {from.GetReturnType()}, true, false);
+					AddEdgePair(*source, {donors[0].binding}, *receiver, {ref.binding}, {from.GetReturnType()}, true,
+					            false);
 				}
 			}
 		}
@@ -607,9 +609,10 @@ void BaseGraphManager::AddCTEReceiverEdges(LogicalComparisonJoin &join) {
 // An unresolved output can still be bounded by a single source domain.
 // Keep the edge one-way: filtering the input of a ranking could change its winners.
 void BaseGraphManager::AddDomainEdge(LogicalOperator &source_input, const BoundColumnRefExpression &source_key,
-                                     LogicalOperator &target_input, const BoundColumnRefExpression &target_key, bool null_safe) {
+                                     LogicalOperator &target_input, const BoundColumnRefExpression &target_key,
+                                     bool null_safe) {
 	auto targets = predicate_transfer_graph::FindPredicateTargets(target_input, target_key.Binding());
-	auto type = source_key.GetReturnType();
+	const auto &type = source_key.GetReturnType();
 	if (!IsSingleScanKey(targets, type)) {
 		return;
 	}
@@ -619,14 +622,14 @@ void BaseGraphManager::AddDomainEdge(LogicalOperator &source_input, const BoundC
 		if (!scan.function.statistics_extended || col.GetIndex() >= scan.GetColumnIds().size()) {
 			return;
 		}
-		TableFunctionGetStatisticsInput in(scan.bind_data.get(),scan.GetColumnIds()[col]);
+		TableFunctionGetStatisticsInput in(scan.bind_data.get(), scan.GetColumnIds()[col]);
 		auto stats = scan.function.statistics_extended(table_operator_manager.context, in);
 		if (!stats || stats->CanHaveNull()) {
 			return;
 		}
 	}
-	bool full_group = predicate_transfer_graph::IsGroupedInput(target_input) &&
-	                  !scan.table_filters.FilterCount() && !scan.table_filters.HasMultiColumnFilters();
+	bool full_group = predicate_transfer_graph::IsGroupedInput(target_input) && !scan.table_filters.FilterCount() &&
+	                  !scan.table_filters.HasMultiColumnFilters();
 	auto donors = predicate_transfer_graph::FindDomainSources(source_input, source_key.Binding(),
 	                                                          full_group || ContainsJoin(target_input));
 	ResolveCTEDonor(table_operator_manager, donors, type);
@@ -692,7 +695,7 @@ static bool IsBelowRowBoundary(LogicalOperator &op, LogicalOperator &target, boo
 }
 
 static bool ProtectRowBoundary(LogicalOperator &input, LogicalOperator &node, ColumnBinding output,
-                              ColumnBinding resolved, const LogicalType &type) {
+                               ColumnBinding resolved, const LogicalType &type) {
 	if (!IsBelowRowBoundary(input, node)) {
 		return false;
 	}
@@ -712,8 +715,8 @@ void BaseGraphManager::AddScalarFilterEdges(LogicalOperator &filter) {
 	    single.conditions[0].GetRHS().GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
 	    (single.conditions[0].GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
 	     single.conditions[0].GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
-	    !TableOperatorManager::IsPrimaryLookup(*single.children[1],
-	        single.conditions[0].GetRHS().Cast<BoundColumnRefExpression>().Binding())) {
+	    !TableOperatorManager::IsPrimaryLookup(
+	        *single.children[1], single.conditions[0].GetRHS().Cast<BoundColumnRefExpression>().Binding())) {
 		return;
 	}
 	for (auto &expr : filter.expressions) {
@@ -797,7 +800,8 @@ bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 				for (idx_t target = 0; target < 2; ++target) {
 					auto &input = *join.children[target];
 					const bool optional = comp_join.join_type == (target ? JoinType::LEFT : JoinType::RIGHT);
-					if (!optional && !(comp_join.join_type == JoinType::INNER && predicate_transfer_graph::IsGroupedInput(input))) {
+					if (!optional &&
+					    !(comp_join.join_type == JoinType::INNER && predicate_transfer_graph::IsGroupedInput(input))) {
 						continue;
 					}
 					auto &source = target ? left_expr : right_expr;
@@ -819,7 +823,8 @@ bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 			auto *right_node = table_operator_manager.GetTableOperator(right_binding.table_index.index);
 			if (!left_node || !right_node) {
 				const bool outer_or_inner = comp_join.join_type == JoinType::INNER ||
-				                            comp_join.join_type == JoinType::LEFT || comp_join.join_type == JoinType::RIGHT;
+				                            comp_join.join_type == JoinType::LEFT ||
+				                            comp_join.join_type == JoinType::RIGHT;
 				if (outer_or_inner) {
 					if (!protect_right) {
 						AddDomainEdge(*join.children[0], left_expr, *join.children[1], right_expr);
@@ -858,10 +863,12 @@ bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 			bucket.right_bindings.push_back(right_binding);
 			bucket.types.push_back(left_key_type);
 
-			bucket.protect_left |= table_operator_manager.IsRuntimeCTEInput(right_binding.table_index.index) ||
-			                       ProtectRowBoundary(*join.children[0], *left_node, left_expr.Binding(), left_binding, left_key_type);
-			bucket.protect_right |= table_operator_manager.IsRuntimeCTEInput(left_binding.table_index.index) ||
-			                        ProtectRowBoundary(*join.children[1], *right_node, right_expr.Binding(), right_binding, right_key_type);
+			bucket.protect_left |=
+			    table_operator_manager.IsRuntimeCTEInput(right_binding.table_index.index) ||
+			    ProtectRowBoundary(*join.children[0], *left_node, left_expr.Binding(), left_binding, left_key_type);
+			bucket.protect_right |=
+			    table_operator_manager.IsRuntimeCTEInput(left_binding.table_index.index) ||
+			    ProtectRowBoundary(*join.children[1], *right_node, right_expr.Binding(), right_binding, right_key_type);
 			if (!protect_left && !protect_right && !bucket.protect_left && !bucket.protect_right) {
 				UnionBindings(left_binding, right_binding, left_key_type, binding_parents, group_map);
 			}
@@ -887,7 +894,8 @@ bool BaseGraphManager::ExtractEdgesInfo(const vector<reference<LogicalOperator>>
 				}
 
 				AddEdgePair(*left_node, std::move(bucket.left_bindings), *right_node, std::move(bucket.right_bindings),
-				            std::move(bucket.types), protect_left || bucket.protect_left, protect_right || bucket.protect_right);
+				            std::move(bucket.types), protect_left || bucket.protect_left,
+				            protect_right || bucket.protect_right);
 			}
 		}
 		if (table_operator_manager.HasRuntimeCTEInputs() && !config.enable_materialized_cte_lifting &&

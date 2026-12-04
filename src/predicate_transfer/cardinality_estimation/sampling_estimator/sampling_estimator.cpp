@@ -513,11 +513,10 @@ static idx_t SampleCollection(ClientContext &context, const ColumnDataCollection
 	}
 	const bool stats = BloomStructuredLoggingEnabled(context);
 	auto stats_context = stats ? &context : nullptr;
-	const bool profile = config.filter_profiling &&
-	                     (!expr_exec || std::all_of(expr_exec->expressions.begin(), expr_exec->expressions.end(),
-	                                               [](const Expression *expr) {
-		                                               return !expr->CanThrow() && !expr->IsVolatile();
-	                                               }));
+	const bool profile =
+	    config.filter_profiling &&
+	    (!expr_exec || std::all_of(expr_exec->expressions.begin(), expr_exec->expressions.end(),
+	                               [](const Expression *expr) { return !expr->CanThrow() && !expr->IsVolatile(); }));
 	return SampleRows(cdc, columns, config.in_memory_sample_size, config.seed, expr_exec, *active_filters,
 	                  stats_context, phase, table_index, cache, profile ? &context : nullptr, filter_time_ms);
 }
