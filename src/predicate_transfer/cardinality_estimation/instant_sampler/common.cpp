@@ -442,7 +442,8 @@ void ExecuteStorageScan(ClientContext &context, RowGroupCollection &collection, 
 	// the scan when the async executor has no workers.
 	const auto available_workers = MaxValue<idx_t>(TaskScheduler::GetScheduler(context).NumberOfAsyncThreads(), 1);
 	const auto useful_tasks = CeilDivide(result.decoded_rows, STANDARD_VECTOR_SIZE / 2);
-	const auto task_count = std::min({task_limit, sample_vectors.size(), useful_tasks, available_workers});
+	const auto task_count =
+	    std::min<idx_t>({task_limit, static_cast<idx_t>(sample_vectors.size()), useful_tasks, available_workers});
 	D_ASSERT(task_count > 0);
 	result.task_count = task_count;
 	vector<shared_ptr<ColumnDataCollection>> task_outputs(task_count);
