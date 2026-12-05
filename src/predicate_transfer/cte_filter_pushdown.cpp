@@ -131,11 +131,13 @@ void PruneDependentUnnestDemand(LogicalMaterializedCTE &cte, CTEPredicates &pred
 	}
 	auto &join = op->Cast<LogicalComparisonJoin>();
 	bool mark = join.join_type == JoinType::MARK;
+	const auto mark_index = join.mark_index;
 	if (mark && (!parent || parent->type != LogicalOperatorType::LOGICAL_FILTER ||
-	             std::none_of(parent->expressions.begin(), parent->expressions.end(), [&](const auto &expr) {
-		             return expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-		                    expr->template Cast<BoundColumnRefExpression>().Binding().table_index == join.mark_index;
-	             }))) {
+	             std::none_of(parent->expressions.begin(), parent->expressions.end(),
+	                          [mark_index](const unique_ptr<Expression> &expr) {
+		                          return expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
+		                                 expr->Cast<BoundColumnRefExpression>().Binding().table_index == mark_index;
+	                          }))) {
 		return;
 	}
 	// For IN over a correlated list, the null-safe equality identifies the
