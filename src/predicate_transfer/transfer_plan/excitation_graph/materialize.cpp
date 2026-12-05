@@ -341,7 +341,8 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 	prepared.reserve(edges.size());
 	vector<TransferExecutor::FilterBuildSpec> build_specs;
 
-	auto request_build = [&](const vector<ColumnBinding> &keys, const vector<LogicalType> &types, bool track_domain) {
+	auto request_build = [&](const vector<ColumnBinding> &keys, const vector<LogicalType> &types,
+	                         bool track_domain) -> idx_t {
 		for (idx_t i = 0; i < build_specs.size(); ++i) {
 			if (build_specs[i].key_bindings == keys && build_specs[i].key_types == types) {
 				build_specs[i].track_exact_domain |= track_domain;
@@ -349,7 +350,7 @@ vector<shared_ptr<GraphEdge>> ExcitationGraphManager::ActivateTables(idx_t sourc
 			}
 		}
 		build_specs.push_back({keys, types, track_domain});
-		return build_specs.size() - 1;
+		return static_cast<idx_t>(build_specs.size() - 1);
 	};
 	for (auto &edge : edges) {
 		D_ASSERT(!edge->source_columns.empty());
