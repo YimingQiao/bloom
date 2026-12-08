@@ -1,0 +1,49 @@
+name: Browser WebAssembly
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [wasm_eh, wasm_threads]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          submodules: recursive
+      - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984
+        with:
+          version: 6.0.9
+      - name: Build browser extension
+        env:
+          WASM_ARCH: ${{ matrix.arch }}
+        run: |
+          flags='-fwasm-exceptions -DWEBDB_FAST_EXCEPTIONS=1'
+          opts=()
+          if [[ "$WASM_ARCH" == wasm_threads ]]; then
+            flags+=' -DWITH_WASM_THREADS=1 -DWITH_WASM_SIMD=1 -DWITH_WASM_BULK_MEMORY=1 -pthread'
+            opts+=(-DUSE_WASM_THREADS=ON)
+          fi
+          emcmake cmake -G Ninja -S duckdb -B build/wasm \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
+            -DWASM_LOADABLE_EXTENSIONS=ON -DBUILD_EXTENSIONS_ONLY=ON \
+            -DBUILD_SHELL=OFF -DBUILD_UNITTESTS=OFF \
+            "-DCMAKE_CXX_FLAGS=$flags" "-DDUCKDB_EXPLICIT_PLATFORM=$WASM_ARCH" \
+            -DOVERRIDE_GIT_DESCRIBE=v2.0.1 "${opts[@]}"
+          cmake --build build/wasm --target bloom_loadable_extension -j2
+      - name: Install pinned browser dependencies
+        working-directory: test/wasm
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright-core install --with-deps chromium
+      - name: Compare low-memory browser query results
+        run: timeout 120s node test/wasm/browser.cjs build/wasm/extension/bloom/bloom.duckdb_extension.wasm ${{ matrix.arch }}
