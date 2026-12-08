@@ -1,7 +1,7 @@
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
 # DuckDB 2.0 no longer derives release versions from Git tags.
-OVERRIDE_GIT_DESCRIBE := v2.0.0
+OVERRIDE_GIT_DESCRIBE := v2.0.1
 EXT_FLAGS += -DLINK_CORE_EXTENSIONS=ON
 
 EXT_NAME=bloom

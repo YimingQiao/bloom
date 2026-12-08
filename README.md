@@ -25,8 +25,8 @@ Yiming Qiao's papers:
 Adaptive predicate transfer, built into your query plan.</p>
 
 <p align="center">
-  <a href="extension_config.cmake"><img src="https://img.shields.io/badge/Bloom-0.0.4-1e5688" alt="Bloom 0.0.4"></a>
-  <a href="#install-and-load"><img src="https://img.shields.io/badge/DuckDB-2.0.0-1e5688" alt="DuckDB 2.0.0"></a>
+  <a href="extension_config.cmake"><img src="https://img.shields.io/badge/Bloom-0.0.5-1e5688" alt="Bloom 0.0.5"></a>
+  <a href="#install-and-load"><img src="https://img.shields.io/badge/DuckDB-2.0.1-1e5688" alt="DuckDB 2.0.1"></a>
   <a href="https://github.com/YimingQiao/bloom/actions/workflows/MainDistributionPipeline.yml"><img src="https://github.com/YimingQiao/bloom/actions/workflows/MainDistributionPipeline.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="License: MIT"></a>
 </p>
@@ -56,7 +56,7 @@ stay the same.
 
 ## Install and load
 
-For **DuckDB v2.0.0**, install Bloom from the community extension repository:
+For **DuckDB v2.0.1**, install Bloom from the community extension repository:
 
 ```sql
 INSTALL bloom FROM community;

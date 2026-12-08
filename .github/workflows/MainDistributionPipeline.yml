@@ -16,14 +16,16 @@ permissions:
 
 jobs:
   duckdb-stable-build:
-    name: Build DuckDB 2.0.0 binaries
+    name: Build DuckDB 2.0.1 binaries
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@2de802913caf5c9bba0ef267658b20f3cc0486c3
     with:
-      duckdb_version: v2.0.0
-      duckdb_commit: d54cbbe3df17e8e5ce68312f483b4155836112aa
+      duckdb_version: v2.0.1
+      duckdb_commit: 8d78114e90a53823803660bf821f6073ac87da8c
       ci_tools_version: 2de802913caf5c9bba0ef267658b20f3cc0486c3
       extension_name: bloom
-      exclude_archs: linux_amd64_musl;linux_arm64_musl;windows_arm64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads
+      reduced_ci_mode: disabled
+      opt_in_archs: osx_amd64;windows_arm64;linux_amd64_musl;linux_arm64_musl
+      exclude_archs: windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads
 
   code-quality-check:
     name: Code Quality Check
