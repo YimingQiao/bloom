@@ -86,7 +86,7 @@ LOAD 'build/release/extension/bloom/bloom.duckdb_extension';
 
 Bloom also builds for DuckDB-Wasm 2.0.1 (exception-handling and threaded
 variants). The browser integration test compares three-table joins with Bloom
-enabled and disabled, using prepared and instant sampling under a 32 MB DuckDB
+enabled and disabled, using prepared and instant sampling under a 2 GB DuckDB
 memory limit. Check the [community extension compatibility matrix](https://duckdb.org/community_extensions/extensions/bloom)
 for published binaries.
 

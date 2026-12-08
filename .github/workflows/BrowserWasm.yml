@@ -45,5 +45,5 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npx playwright-core install --with-deps chromium
-      - name: Compare low-memory browser query results
+      - name: Compare browser query results
         run: timeout 120s node test/wasm/browser.cjs build/wasm/extension/bloom/bloom.duckdb_extension.wasm ${{ matrix.arch }}

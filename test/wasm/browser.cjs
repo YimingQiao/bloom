@@ -59,7 +59,7 @@ async function main() {
         const platform = (await query('PRAGMA platform'))[0][0];
         await query("LOAD '" + location.origin + "/bloom.duckdb_extension.wasm'");
         const enabled = (await query("SELECT current_setting('enable_bloom')"))[0][0];
-        await query(`SET threads=${threaded ? 2 : 1}; SET memory_limit='32MB'; SET bloom_sample_size=1000; SET bloom_sample_memory_cache=false;`);
+        await query(`SET threads=${threaded ? 2 : 1}; SET memory_limit='2GB'; SET bloom_sample_size=1000; SET bloom_sample_memory_cache=false;`);
         await query("CREATE TABLE fact AS SELECT i::INTEGER AS id, (i%1000)::INTEGER AS k, ('v'||i)::VARCHAR AS payload FROM range(30000) t(i)");
         await query("CREATE TABLE dim AS SELECT i::INTEGER AS k, (i%100=0) AS keep FROM range(1000) t(i)");
         await query("CREATE TABLE bridge AS SELECT i::INTEGER AS id FROM range(30000) t(i) WHERE i%3=0");
@@ -89,6 +89,7 @@ async function main() {
     assert.deepEqual(result.reference, [['100', '1485000', '560']]);
     assert.equal(result.profileHasBloom, true, 'expected an actual Bloom plan rewrite');
     assert.equal(result.settings[0][0], arch === 'wasm_threads' ? '2' : '1');
+    assert.equal(result.settings[0][1], '1.8 GiB');
     console.log(JSON.stringify(result));
   } finally {
     if (browser) await browser.close();
