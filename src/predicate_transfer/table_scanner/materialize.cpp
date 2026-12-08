@@ -616,8 +616,8 @@ void TableMaterialization::Materialize(ScannerFilterSet &filters, optional_idx e
 			rowid_chunk_col_ = FindChunkCol(row_id);
 			D_ASSERT(rowid_chunk_col_ != DConstants::INVALID_INDEX);
 			if (LogEnabled()) {
-				fprintf(stderr, "  [LateMat] %s: rowid at materialized output %lu\n", get.GetTable()->name.c_str(),
-				        rowid_chunk_col_);
+				fprintf(stderr, "  [LateMat] %s: rowid at materialized output %llu\n", get.GetTable()->name.c_str(),
+				        static_cast<unsigned long long>(rowid_chunk_col_));
 			}
 		}
 		if (is_pruned_) {

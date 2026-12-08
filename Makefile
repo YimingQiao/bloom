@@ -8,3 +8,8 @@ EXT_NAME=bloom
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
+
+# Threaded DuckDB-Wasm uses the same exception ABI as wasm_eh.
+# Keep older extension-ci-tools Makefiles compatible until the upstream fix lands.
+WASM_COMPILE_TIME_EH_FLAGS = $(WASM_CXX_EH_FLAGS)
+wasm_threads: EXT_FLAGS += -DUSE_WASM_THREADS=ON

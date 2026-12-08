@@ -969,7 +969,8 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 		switch (result.kind) {
 		case TableTransferResult::Kind::Empty:
 			if (enable_profiler) {
-				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%lu → EmptyResult\n", table_id);
+				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%llu → EmptyResult\n",
+				        static_cast<unsigned long long>(table_id));
 			}
 			// The native constructor resolves projection maps before capturing
 			// the output layout; cached types can predate column pruning.
@@ -989,12 +990,14 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 			// the FILTER chain; MemoryScan would strip it.
 			if (result.scanner->HasPendingExprFilter()) {
 				if (enable_profiler) {
-					fprintf(stderr, "\t[RewriteQueryPlan] table_id=%lu → Passthrough\n", table_id);
+					fprintf(stderr, "\t[RewriteQueryPlan] table_id=%llu → Passthrough\n",
+					        static_cast<unsigned long long>(table_id));
 				}
 				return op;
 			}
 			if (enable_profiler) {
-				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%lu → MemoryScan\n", table_id);
+				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%llu → MemoryScan\n",
+				        static_cast<unsigned long long>(table_id));
 			}
 			// IMPORTANT: re-resolve types before reading. LogicalFilter (and any
 			// op with a projection_map) maps types through projection_map at
@@ -1023,15 +1026,16 @@ unique_ptr<LogicalOperator> PredicateTransferOptimizer::RewriteQueryPlan(unique_
 			// late materialization). Never splice a null into the plan — keep
 			// the original subtree; it is correct, just without the Bloom rewrite.
 			if (enable_profiler) {
-				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%lu → MemoryScan FAILED, falling back to Passthrough\n",
-				        table_id);
+				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%llu → MemoryScan FAILED, falling back to Passthrough\n",
+				        static_cast<unsigned long long>(table_id));
 			}
 			return op;
 		}
 
 		case TableTransferResult::Kind::DefaultScan:
 			if (enable_profiler) {
-				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%lu → DefaultScan\n", table_id);
+				fprintf(stderr, "\t[RewriteQueryPlan] table_id=%llu → DefaultScan\n",
+				        static_cast<unsigned long long>(table_id));
 			}
 			InjectDefaultScanFilters(excitation_mgr, op, result.row_id_filter, result.direct_filters);
 			if (result.direct_filters || result.row_id_filter) {

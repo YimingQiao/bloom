@@ -14,3 +14,5 @@ benchmark_results/
 docs/porting-memory.md
 core
 core.*
+
+/test/wasm/node_modules

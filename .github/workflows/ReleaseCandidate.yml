@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    name: Build native release matrix
+    name: Build release matrix
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@2de802913caf5c9bba0ef267658b20f3cc0486c3
     with:
       duckdb_version: v2.0.1
@@ -28,7 +28,7 @@ jobs:
       extension_name: bloom
       reduced_ci_mode: disabled
       opt_in_archs: osx_amd64;windows_arm64;linux_amd64_musl;linux_arm64_musl
-      exclude_archs: windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads
+      exclude_archs: windows_amd64_mingw;wasm_mvp
       artifact_postfix: -release-candidate
 
   package:

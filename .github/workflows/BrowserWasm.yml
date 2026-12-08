@@ -1,0 +1,35 @@
+name: Browser WebAssembly
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [wasm_eh, wasm_threads]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          submodules: recursive
+      - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984
+        with:
+          version: 6.0.9
+      - name: Build browser extension
+        env:
+          WASM_ARCH: ${{ matrix.arch }}
+        run: make "$WASM_ARCH"
+      - name: Install pinned browser dependencies
+        working-directory: test/wasm
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright-core install --with-deps chromium
+      - name: Compare browser query results
+        run: timeout 120s node test/wasm/browser.cjs build/${{ matrix.arch }}/extension/bloom/bloom.duckdb_extension.wasm ${{ matrix.arch }}
