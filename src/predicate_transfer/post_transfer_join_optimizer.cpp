@@ -84,10 +84,9 @@ using PostTransferStats = reference_map_t<LogicalOperator, RelationStats>;
 
 void SetStatsCardinality(RelationStats &stats, idx_t rows) {
 	stats.cardinality = rows;
-	for (auto &column : stats.columns) {
-		auto &distinct = column.distinct_count.distinct_count;
-		distinct = MinValue(distinct, rows);
-	}
+	// The complete domain is unchanged by a transfer; only current domains
+	// are bounded by the new materialized cardinality.
+	stats.CapCurrentDomainsToCardinality();
 }
 
 bool OptimizeRegion(Optimizer &optimizer, LogicalOperator &plan, const reference_set_t<LogicalOperator> &updated,

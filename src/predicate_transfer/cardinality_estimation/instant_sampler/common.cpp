@@ -31,25 +31,25 @@ public:
 	          segment, BufferManager::GetBufferManager(segment.GetDatabase()).Pin(segment.GetBlockHandle())),
 	      decoded_strings(segment.GetType(), nullptr) {
 		Initialize(false);
-		if (mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
+		if (layout.mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
 			return;
 		}
-		offsets.resize(dict_count);
+		offsets.resize(layout.dict_count);
 		idx_t offset = 0;
-		for (idx_t index = 0; index < dict_count; index++) {
+		for (idx_t index = 0; index < layout.dict_count; index++) {
 			offsets[index] = NumericCast<uint32_t>(offset);
 			offset += string_lengths[index];
 		}
-		if (offset > dictionary_size) {
+		if (offset > layout.dictionary.Size()) {
 			throw IOException("DICT_FSST sample dictionary lengths exceed the segment dictionary size");
 		}
 		if (decoder) {
-			decoded.resize(dict_count);
+			decoded.resize(layout.dict_count);
 		}
 	}
 
 	void ScanSample(Vector &result, idx_t result_offset, idx_t start, idx_t count) {
-		if (mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
+		if (layout.mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
 			ScanToFlatVector(result, result_offset, start, count);
 			return;
 		}
@@ -58,7 +58,7 @@ public:
 		auto output = FlatVector::Writer<string_t>(result, count, result_offset);
 		for (idx_t row = 0; row < count; row++) {
 			const auto index = indices.get_index(row);
-			if (index >= dict_count) {
+			if (index >= layout.dict_count) {
 				throw IOException("DICT_FSST sample references an invalid dictionary index");
 			}
 			if (index == 0) {
@@ -72,7 +72,7 @@ public:
 private:
 	string_t ReadString(idx_t index) {
 		const auto length = string_lengths[index];
-		auto data = char_ptr_cast(dict_ptr + offsets[index]);
+		auto data = const_char_ptr_cast(layout.dictionary.GetBytes(offsets[index], length).data());
 		if (!decoder || length == 0) {
 			return string_t(data, length);
 		}

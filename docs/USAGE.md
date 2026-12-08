@@ -2,7 +2,7 @@
 
 [Back to Bloom](../README.md)
 
-Bloom on `main` builds against upstream DuckDB v2.0.0. The
+Bloom on `main` builds against upstream DuckDB v2.0.1. The
 `experiment/duckdb2.0-pro` branch pins the modified DuckDB used for
 experiments with ART Fetch, scan predicate order hints, Bloom bitmap
 intersection, and parallel hash joins during predicate transfer.

@@ -7,12 +7,12 @@ require bloom
 query T
 SELECT version();
 ----
-v2.0.0
+v2.0.1
 
 query T
 SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'bloom';
 ----
-v0.0.4
+v0.0.5
 
 query I
 SELECT current_setting('enable_bloom');

@@ -6,12 +6,12 @@ on:
       duckdb_version:
         description: Full 40-character DuckDB commit used for compilation
         required: true
-        default: d54cbbe3df17e8e5ce68312f483b4155836112aa
+        default: 8d78114e90a53823803660bf821f6073ac87da8c
         type: string
       extension_version:
         description: Bloom version from extension_config.cmake (without v)
         required: true
-        default: 0.0.4
+        default: 0.0.5
         type: string
 
 permissions:
@@ -22,13 +22,13 @@ jobs:
     name: Build native release matrix
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@2de802913caf5c9bba0ef267658b20f3cc0486c3
     with:
-      duckdb_version: v2.0.0
+      duckdb_version: v2.0.1
       duckdb_commit: ${{ inputs.duckdb_version }}
       ci_tools_version: 2de802913caf5c9bba0ef267658b20f3cc0486c3
       extension_name: bloom
       reduced_ci_mode: disabled
-      opt_in_archs: osx_amd64
-      exclude_archs: linux_amd64_musl;linux_arm64_musl;windows_arm64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads
+      opt_in_archs: osx_amd64;windows_arm64;linux_amd64_musl;linux_arm64_musl
+      exclude_archs: windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads
       artifact_postfix: -release-candidate
 
   package:
@@ -61,12 +61,12 @@ jobs:
             exit 1
           fi
 
-          if [[ "${duckdb_ref}" != "d54cbbe3df17e8e5ce68312f483b4155836112aa" ]]; then
-            echo "::error::This release targets DuckDB v2.0.0"
+          if [[ "${duckdb_ref}" != "8d78114e90a53823803660bf821f6073ac87da8c" ]]; then
+            echo "::error::This release targets DuckDB v2.0.1"
             exit 1
           fi
 
-          echo "revision=v2.0.0" >> "${GITHUB_OUTPUT}"
+          echo "revision=v2.0.1" >> "${GITHUB_OUTPUT}"
 
       - name: Download platform artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
@@ -82,10 +82,10 @@ jobs:
             --extension-version '${{ inputs.extension_version }}' \
             --duckdb-revision '${{ steps.versions.outputs.revision }}' \
             --duckdb-build-ref '${{ inputs.duckdb_version }}' \
-            --artifact-prefix 'bloom-v2.0.0-extension-' \
+            --artifact-prefix 'bloom-v2.0.1-extension-' \
             --artifact-postfix=-release-candidate \
             --expected-platforms \
-              linux_amd64,linux_arm64,osx_amd64,osx_arm64,windows_amd64
+              linux_amd64,linux_arm64,linux_amd64_musl,linux_arm64_musl,osx_amd64,osx_arm64,windows_amd64,windows_arm64
 
       - name: Upload packaged release candidate
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

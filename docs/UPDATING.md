@@ -1,7 +1,7 @@
 # Updating the pinned DuckDB version
 
-Bloom targets DuckDB **v2.0.0**, pinned to
-`d54cbbe3df17e8e5ce68312f483b4155836112aa`. It builds against the unmodified
+Bloom targets DuckDB **v2.0.1**, pinned to
+`8d78114e90a53823803660bf821f6073ac87da8c`. It builds against the unmodified
 release source. To update to another DuckDB release:
 
 1. Update the `duckdb` submodule:

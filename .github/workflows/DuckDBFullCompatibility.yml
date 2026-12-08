@@ -48,7 +48,7 @@ jobs:
             -S duckdb \
             -B "$BUILD_DIR" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DDUCKDB_EXPLICIT_VERSION=v2.0.0 \
+            -DDUCKDB_EXPLICIT_VERSION=v2.0.1 \
             -DEXTENSION_STATIC_BUILD=1 \
             -DDUCKDB_EXTENSION_CONFIGS="$GITHUB_WORKSPACE/extension_config.cmake" \
             -DBUILD_EXTENSIONS='core_functions;parquet;tpch;tpcds' \
